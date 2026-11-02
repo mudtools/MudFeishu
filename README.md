@@ -484,6 +484,18 @@ MudFeishu/
 
 ---
 
+## 关注公众号
+
+<div align="center">
+
+<img src="./documents/qrcode.jpg" alt="MudFeishu 公众号二维码" width="180" />
+
+扫码关注公众号，第一时间获取版本发布、升级说明与飞书集成实践。
+
+</div>
+
+---
+
 <div align="center">
 
 **如果觉得 MudFeishu 对你有帮助，请给个 ⭐Star 支持一下！**

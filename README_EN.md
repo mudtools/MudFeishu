@@ -927,6 +927,18 @@ This project is licensed under the [MIT License](./LICENSE), allowing both comme
 
 ---
 
+## Follow Us
+
+<div align="center">
+
+<img src="./documents/qrcode.jpg" alt="WeChat official account QR code" width="180" />
+
+Scan the QR code to follow our WeChat official account for release notes, upgrade guides and Feishu integration articles (Chinese).
+
+</div>
+
+---
+
 <div align="center">
 
 **If MudFeishu helps you, please give us a ⭐Star to support us!**

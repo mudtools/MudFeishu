@@ -104,6 +104,27 @@ public static class FeishuServiceCollectionExtensions
     /// </remarks>
     internal static IServiceCollection AddFeishuAppBaseServices(this IServiceCollection services, List<FeishuAppConfig> configs, IConfiguration? configuration = null)
     {
+        // 调用顺序即契约：各步骤之间依赖 TryAdd 的"先注册者胜出"与 IHostedService 的启动顺序，
+        // 调整顺序前先看对应方法内的顺序约束注释。
+        ConfigureDomainsAndAuthorization(services);
+        AddAppHttpClients(services, configs);
+        AddResiliencePolicies(services, configs);
+        AddAuthenticationAndSerialization(services);
+        AddTokenInfrastructure(services, configuration);
+        AddBackgroundServicesAndHealthChecks(services);
+
+        // 必须放在本方法末尾：装饰器要捕获"最后生效"的 IFeishuTokenStoreFactory 描述符，
+        // 才能覆盖 Redis 等扩展先行完成的预注册。
+        DecorateTokenStoreFactoryForEncryption(services);
+
+        return services;
+    }
+
+    /// <summary>
+    /// 注入飞书域名白名单，并注册带 appKey 切换入口的默认授权器。
+    /// </summary>
+    private static void ConfigureDomainsAndAuthorization(IServiceCollection services)
+    {
         foreach (var domain in FeishuAllowedDomains)
         {
             UrlValidator.AddAllowedDomain(domain);
@@ -114,7 +135,13 @@ public static class FeishuServiceCollectionExtensions
         // appKey 来源于外部请求参数时，宿主必须在 AddFeishuApp 之前注册绑定主体的授权器（TryAdd：先注册者胜出）。
         services.TryAddSingleton<IAppAccessAuthorizer>(sp =>
             AppKeyAllowListAuthorizer.FromPredicate(appKey => sp.GetRequiredService<IFeishuAppManager>().HasApp(appKey)));
+    }
 
+    /// <summary>
+    /// 为每个应用注册命名 HttpClient（含 BaseUrl / Timeout 热更新）。
+    /// </summary>
+    private static void AddAppHttpClients(IServiceCollection services, List<FeishuAppConfig> configs)
+    {
         // 重复 AppKey 必须在注册期失败：命名 HttpClient 的同名键会覆盖
         // EnhancedHttpClientFactoryOptions.ClientFactories，行为不可预测。
         var duplicateAppKey = configs.GroupBy(c => c.AppKey, StringComparer.Ordinal)
@@ -180,7 +207,13 @@ public static class FeishuServiceCollectionExtensions
                 }
             });
         }
+    }
 
+    /// <summary>
+    /// 注册全局弹性策略与 per-app 弹性策略解析器。
+    /// </summary>
+    private static void AddResiliencePolicies(IServiceCollection services, List<FeishuAppConfig> configs)
+    {
         var defaultConfig = configs.FirstOrDefault(c => c.IsDefault) ?? configs.FirstOrDefault();
         if (defaultConfig != null)
         {
@@ -209,8 +242,14 @@ public static class FeishuServiceCollectionExtensions
                 appKey => CreateResilienceOptionsFromConfig(ResolveLatestAppConfigs(sp) ?? configs, appKey),
                 logger);
         });
+    }
 
-        // 必须放在上面的 AddMudHttpClient 循环之后：本扩展用 TryAdd 注册
+    /// <summary>
+    /// 注册认证 API、客户端工厂、行为选项、JSON 序列化上下文与内存缓存。
+    /// </summary>
+    private static void AddAuthenticationAndSerialization(IServiceCollection services)
+    {
+        // 必须放在 AddMudHttpClient 循环之后：本扩展用 TryAdd 注册
         // IHttpRequestExecutor / IBaseHttpClient，AddMudHttpClient 的装配必须优先。
         // FeishuAppManager.CreateAppContext 依赖 IFeishuAuthentication，缺失时应用上下文创建直接失败。
         services.AddAuthenticationWebApiHttpClient();
@@ -245,7 +284,13 @@ public static class FeishuServiceCollectionExtensions
         {
             services.AddMemoryCache();
         }
+    }
 
+    /// <summary>
+    /// 注册用户上下文、应用上下文持有器、应用键访问器、令牌存储与令牌工厂、令牌恢复策略。
+    /// </summary>
+    private static void AddTokenInfrastructure(IServiceCollection services, IConfiguration? configuration)
+    {
         // 必须先于 AddTokenProvider()：它内部 TryAddSingleton<ICurrentUserContext>，
         // 先注册会让飞书桥接失效，两个上下文实例状态不再共享。
         services.TryAddSingleton<IFeishuCurrentUserContext, DefaultFeishuCurrentUserContext>();
@@ -297,7 +342,13 @@ public static class FeishuServiceCollectionExtensions
             services.TryAddSingleton<IValidateOptions<TokenRecoveryOptions>, TokenRecoveryOptionsValidator>();
             services.TryAddSingleton(sp => sp.GetRequiredService<IOptions<TokenRecoveryOptions>>().Value);
         }
+    }
 
+    /// <summary>
+    /// 注册令牌注册托管服务、主动刷新后台服务与健康检查。
+    /// </summary>
+    private static void AddBackgroundServicesAndHealthChecks(IServiceCollection services)
+    {
 #if NET6_0_OR_GREATER
         // 必须先于 TokenRefreshBackgroundService 注册：IHostedService 按注册顺序启动，
         // 顺序反了后台服务会误报"未注册任何令牌管理器"（DI 解析发生在全部注册完成之后，不受影响）。
@@ -334,12 +385,6 @@ public static class FeishuServiceCollectionExtensions
             options.CircuitBreaker.MaxOpenCount = 0;
             options.CircuitBreaker.MaxHalfOpenCount = 2;
         });
-
-        // 必须放在本方法末尾：装饰器要捕获"最后生效"的 IFeishuTokenStoreFactory 描述符，
-        // 才能覆盖 Redis 等扩展先行完成的预注册。
-        DecorateTokenStoreFactoryForEncryption(services);
-
-        return services;
     }
 
     /// <summary>

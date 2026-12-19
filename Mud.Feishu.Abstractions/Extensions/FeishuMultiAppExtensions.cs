@@ -359,6 +359,25 @@ public static class FeishuMultiAppExtensions
 #endif
     private static void RegisterCoreServicesWithoutAppManager(IServiceCollection services, List<FeishuAppConfig> configs, IConfiguration? configuration = null, string? sectionName = null)
     {
+        RegisterAppContextAndOptionsPipeline(services, configs, configuration, sectionName);
+        RegisterTokenBridges(services);
+    }
+
+    /// <summary>
+    /// 注册默认应用上下文桥接，以及 <c>List&lt;FeishuAppConfig&gt;</c> 的配置绑定与默认应用推断链。
+    /// </summary>
+    /// <remarks>
+    /// 配置快照只经 <c>IOptions&lt;List&lt;FeishuAppConfig&gt;&gt;</c> 提供：注册可变 <c>List</c> 实例
+    /// 会绕过热更新，与 IOptions 形成第二个真相源。
+    /// </remarks>
+#if NET6_0_OR_GREATER
+    [RequiresUnreferencedCode("反射式配置绑定（ConfigurationBinder.Bind）在裁剪下无法静态分析配置类型成员")]
+#endif
+#if NET7_0_OR_GREATER
+    [RequiresDynamicCode("反射式配置绑定（ConfigurationBinder.Bind）在 AOT/动态代码生成环境下不可用")]
+#endif
+    private static void RegisterAppContextAndOptionsPipeline(IServiceCollection services, List<FeishuAppConfig> configs, IConfiguration? configuration = null, string? sectionName = null)
+    {
         // 必须是转发代理而不是实例快照：工厂结果会被容器永久缓存，SetDefaultApp 后注入方会继续
         // 使用旧应用的凭据（跨应用误用），热更新后还会持有已 Dispose 的上下文。
         // 仅当宿主需要把 IFeishuAppContext 强转为具体 FeishuAppContext 时才置 ForwardDefaultAppContext=false。
@@ -370,9 +389,6 @@ public static class FeishuMultiAppExtensions
                 ? new ForwardingFeishuAppContext(() => appManager.GetDefaultApp())
                 : (IFeishuAppContext)appManager.GetDefaultApp();
         });
-
-        // 配置快照只经 IOptions<List<FeishuAppConfig>> 提供：注册可变 List 实例会绕过热更新，
-        // 与 IOptions 形成第二个真相源。
 
         // 有 IConfiguration 走配置节绑定（支持热更新），否则回退闭包绑定。
         if (configuration != null && sectionName != null)
@@ -419,7 +435,13 @@ public static class FeishuMultiAppExtensions
                 options[0].IsDefault = true;
             }
         });
+    }
 
+    /// <summary>
+    /// 注册令牌管理器解析器与默认应用的令牌管理器转发桥接。
+    /// </summary>
+    private static void RegisterTokenBridges(IServiceCollection services)
+    {
         // 多应用模式下获取令牌管理器的推荐入口。
         services.TryAddSingleton<IFeishuTokenManagerResolver, FeishuTokenManagerResolver>();
 

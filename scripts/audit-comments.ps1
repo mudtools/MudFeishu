@@ -76,6 +76,7 @@ param(
     [switch]$Force,
     [switch]$IncludeDataModels,
     [switch]$ListAll,
+    [switch]$SelfTest,
     [int]$Top = 20
 )
 
@@ -131,6 +132,18 @@ $r01Patterns = @(
     '(?<![A-Za-z0-9])M-\d+'
     '(?<![A-Za-z0-9])R-\d+'
     '(?<![A-Za-z0-9])X\d+\b'
+    # Families measured in the DI composition roots (FeishuServiceCollectionExtensions /
+    # FeishuMultiAppExtensions) that the first table missed entirely: the audit reported
+    # zero E-level hits for Mud.Feishu.Abstractions while those two files carried 12 such ids.
+    # A pattern table that does not name the family in use is a silent zero-hit gate.
+    '(?<![A-Za-z0-9])R\d+\b'
+    '(?<![A-Za-z0-9])P\d-\d+'
+    '\bENH-\d+'
+    '\bMA-\d+'
+    '\bREG-\d+'
+    '\bT-[A-Z]\d-\d+'
+    '(?<![A-Za-z0-9])m-\d+\b'
+    'v\d+\.\d+\s*\u4FEE\u590D'
 )
 
 # --- R-02: repair-history wording (compare-with-the-past narration) --------------------------
@@ -145,6 +158,13 @@ $r02Patterns = @(
     '\u539F\u5148'
     '\u4E0D\u518D\u8BEF\u5224'
     '\u672C\u4ED3'
+    # Compare-with-the-past wording that survived the first table in the composition roots.
+    # '\u4E0D\u518D' (no longer) is deliberately NOT a pattern: "state is no longer shared" is a
+    # live contract statement, not history.
+    '\u6B64\u524D'
+    '\u73B0\u7EDF\u4E00'
+    '\u66FF\u4EE3\u4E86'
+    '\u5DF2\u79FB\u9664'
 )
 
 # --- R-04: internal document paths must not be hard-coded in source comments -----------------
@@ -218,6 +238,66 @@ $rules = @(
 )
 $wVocabularyRegexes = New-RegexList $wVocabularyPatterns
 $wStrongWordRegex = [regex]::new($wStrongWordPattern, [System.Text.RegularExpressions.RegexOptions]::None)
+
+# ---------------------------------------------------------------- self-test
+# Proves the pattern table still recognises the token families it claims to cover.  A table that
+# silently loses a row (family renamed in code, new round-id spelling introduced) reports zero
+# hits and looks green -- measured: Mud.Feishu.Abstractions scored 0 E-level hits while its two DI
+# composition roots carried 12 internal ids (R4 / P1-4 / ENH-1 / MA-05 / REG-03 / T-M3-4 / m-1).
+# Samples are \uXXXX escaped to keep this file pure ASCII (see the ENCODING note above).
+if ($SelfTest) {
+    $selfTestRows = @(
+        @{ Line = '// BC-27 upstream'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// TMF-02'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// U-3 lease'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// D10 purge'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// P1-4 register'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// R4 config compat'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// ENH-1 decorator'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// MA-05 design'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// REG-03 lazy load'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// T-M3-4 pattern'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// m-1 visible in Release'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// v1.1 \u4FEE\u590D P1'; Rule = 'R-01'; Hit = $true }
+        @{ Line = '// \u4FEE\u590D\u524D fixed endpoints[0]'; Rule = 'R-02'; Hit = $true }
+        @{ Line = '// \u6B64\u524D only Webhook registered it'; Rule = 'R-02'; Hit = $true }
+        @{ Line = '// \u73B0\u7EDF\u4E00 in base layer'; Rule = 'R-02'; Hit = $true }
+        @{ Line = '// see documents/DecisionArchive.md'; Rule = 'R-04'; Hit = $true }
+        @{ Line = '// ========== section =========='; Rule = 'R-06'; Hit = $true }
+        @{ Line = '// must walk every writable master node'; Rule = 'R-01'; Hit = $false }
+        @{ Line = '// UTF16 encoding'; Rule = 'R-01'; Hit = $false }
+        @{ Line = '// both contexts \u4E0D\u518D share state'; Rule = 'R-02'; Hit = $false }
+        @{ Line = '// https://open.feishu.cn/document/server-docs/x'; Rule = 'R-04'; Hit = $false }
+    )
+
+    $selfTestFailures = 0
+    foreach ($row in $selfTestRows) {
+        $sample = [regex]::Unescape($row.Line)
+        $ruleId = $row.Rule
+        $expect = $row.Hit
+        $rule = @($rules | Where-Object { $_.Id -eq $ruleId })[0]
+        if ($null -eq $rule) {
+            Write-Host "[FAIL] self-test: unknown rule $ruleId" -ForegroundColor Red
+            $selfTestFailures++
+            continue
+        }
+        $hit = $false
+        foreach ($rx in $rule.Patterns) {
+            if ($rx.IsMatch($sample)) { $hit = $true; break }
+        }
+        if ($hit -ne $expect) {
+            Write-Host "[FAIL] self-test: $ruleId expected=$expect got=$hit :: $sample" -ForegroundColor Red
+            $selfTestFailures++
+        }
+    }
+
+    if ($selfTestFailures -gt 0) {
+        Write-Host "[FAIL] Comment audit self-test: $selfTestFailures row(s) disagree with the pattern table." -ForegroundColor Red
+        exit 2
+    }
+    Write-Host "[OK] Comment audit self-test: $($selfTestRows.Count) rows agree with the pattern table." -ForegroundColor Green
+    exit 0
+}
 
 function ConvertTo-AuditPath([string]$path) { return $path.Replace('\', '/') }
 

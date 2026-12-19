@@ -89,33 +89,25 @@ public static class FeishuMultiAppExtensions
         if (configuration == null)
             throw new ArgumentNullException(nameof(configuration));
 
-        // 检测是否已注册单应用模式的TokenManager,给出警告
         DetectAndWarnSingleAppRegistration(services);
 
-        // 先加载配置
         var configs = new List<FeishuAppConfig>();
         var section = configuration.GetSection(sectionName);
         section.Bind(configs);
-        // R4：配置 JSON 兼容——扁平 TimeOut/Retry*/CircuitBreaker* 回填嵌套属性
+        // 扁平旧键（TimeOut/Retry*/CircuitBreaker*）回填嵌套属性，兼容历史配置
         var children = section.GetChildren().ToList();
         for (var i = 0; i < children.Count && i < configs.Count; i++)
             configs[i].ApplyLegacyFlatKeys(children[i]);
 
-        // 验证并设置默认应用
         ValidateAndSetDefaultApp(configs);
-
         validateConfig?.Invoke(configs);
 
-        // 注册基础服务（HttpClient工厂）
+        // 顺序即契约：基础服务（命名 HttpClient / 认证 API）必须先于核心服务注册（TryAdd 先注册者胜出）。
         services.AddFeishuAppBaseServices(configs, configuration);
 
-        // FeishuAppOptions 配置节绑定。
-        // 仅调用 AddOptions<FeishuAppOptions>() **不会绑定任何配置节**，
-        // FeishuAppOptions.SectionName 会是死常量，6 个行为开关无法经
-        // appsettings 下发（README 的「读取点」表会让读者误以为可配）。
+        // 仅 AddOptions<FeishuAppOptions>() 不绑定配置节：6 个行为开关必须经该节下发。
         RegisterFeishuAppOptionsBinding(services, configuration);
 
-        // 注册核心服务（应用管理器、默认应用上下文、配置）
         RegisterCoreServices(services, configs, configuration, sectionName);
         return services;
     }
@@ -126,21 +118,10 @@ public static class FeishuMultiAppExtensions
     /// <param name="services">服务集合。</param>
     /// <param name="configuration">宿主配置。</param>
     /// <remarks>
-    /// <para>
-    /// <b>为什么用委托式 <c>Configure</c> 而不是 <c>Configure&lt;T&gt;(IConfiguration)</c> 重载</b>：
-    /// 后者的反射绑定调用点无法被配置绑定源生成器拦截，会让严格 AOT 冒烟出现
-    /// <c>IL2026</c>/<c>IL3050</c>（该结论已记录在
-    /// <c>FeishuServiceCollectionExtensions</c> 中 <c>TokenRecoveryOptions</c> 的同名注释里）。
-    /// 因此本方法必须带 <c>RequiresUnreferencedCode</c> / <c>RequiresDynamicCode</c> 标注，
-    /// 并由同样带标注的 <c>AddFeishuApp</c> 重载调用——**不得**下沉到未标注的
-    /// internal <c>AddFeishuAppBaseServices</c>。
-    /// </para>
-    /// <para>
-    /// <b>为什么不注册 <c>IOptionsChangeTokenSource</c></b>：<see cref="FeishuAppOptions"/> 的 6 个属性
-    /// 全部被文档化为「启动快照」，且全仓库**没有任何** <c>IOptionsMonitor&lt;FeishuAppOptions&gt;</c>
-    /// 消费方（消费方一律为 <c>IOptions&lt;FeishuAppOptions&gt;</c>，其 <c>OptionsManager</c> 自带私有缓存、
-    /// 不观察变更令牌）。注册变更令牌只会制造「可热更」的假象，属 R5 要清理的死接线，故不注册。
-    /// </para>
+    /// 必须用委托式 <c>Configure</c>：<c>Configure&lt;T&gt;(IConfiguration)</c> 重载的反射绑定调用点
+    /// 无法被配置绑定源生成器拦截，会破坏严格 AOT 冒烟（IL2026/IL3050），故本方法及其调用方必须
+    /// 带 <c>RequiresUnreferencedCode</c> / <c>RequiresDynamicCode</c> 标注。
+    /// 不注册 <c>IOptionsChangeTokenSource</c>：本类型全部属性都是启动快照，没有 <c>IOptionsMonitor</c> 消费方。
     /// </remarks>
 #if NET6_0_OR_GREATER
     [RequiresUnreferencedCode("反射式配置绑定（ConfigurationBinder.Bind）在裁剪下无法静态分析配置类型成员")]
@@ -156,8 +137,7 @@ public static class FeishuMultiAppExtensions
         services.TryAddSingleton<IValidateOptions<FeishuAppOptions>, FeishuAppOptionsValidator>();
 
 #if NET6_0_OR_GREATER
-        // 与 RedisOptions 的 T-M3-4 模式一致：net6+ 在宿主启动期即触发校验（fail-fast）；
-        // netstandard2.0 无 ValidateOnStart，由 IValidateOptions 在首次解析时触发。
+        // net6+ 在宿主启动期即校验（fail-fast）；netstandard2.0 无 ValidateOnStart，退化为首次解析时校验。
         services.AddOptions<FeishuAppOptions>().ValidateOnStart();
 #endif
     }
@@ -166,10 +146,8 @@ public static class FeishuMultiAppExtensions
     /// 检测并警告单应用模式注册
     /// </summary>
     /// <remarks>
-    /// 检测到单应用模式的 TokenManager 注册时发出警告。
-    /// 注意：由于桥接注册使用 <c>TryAddSingleton</c>（已存在则跳过），
-    /// 单应用模式的注册实际上会优先生效，而非被忽略。
-    /// 此警告提醒用户存在配置冲突，建议统一使用多应用模式。
+    /// 桥接注册使用 <c>TryAddSingleton</c>，因此单应用模式的注册实际会优先生效而非被忽略，
+    /// 结果是多应用模式的默认应用令牌管理器桥接可能被跳过。
     /// </remarks>
     private static void DetectAndWarnSingleAppRegistration(IServiceCollection services)
     {
@@ -180,8 +158,8 @@ public static class FeishuMultiAppExtensions
 
         if (hasTenantTokenManager)
         {
-            // m-1 修复：使用 Console.Error 替代 Debug.WriteLine，确保 Release 编译模式下警告可见。
-            // ConfigureServices 阶段无法使用 ILogger（服务容器尚未构建），Console.Error 是唯一可靠的输出渠道。
+            // ConfigureServices 阶段容器尚未构建，Console.Error 是唯一可靠通道
+            // （Debug.WriteLine 在 Release 下会被裁掉）。
             Console.Error.WriteLine(
                 "[MudFeishu] 检测到已注册单应用模式的TokenManager。多应用模式已启用，由于使用 TryAddSingleton 语义，" +
                 "单应用模式的TokenManager将优先生效（而非被忽略），可能导致多应用模式下默认应用令牌管理器桥接注册被跳过。" +
@@ -200,19 +178,7 @@ public static class FeishuMultiAppExtensions
     /// <exception cref="ArgumentNullException">当参数为null时抛出</exception>
     /// <exception cref="InvalidOperationException">当配置无效时抛出</exception>
     /// <remarks>
-    /// 通过代码方式配置飞书应用。
-    /// 配置示例：
-    /// <code>
-    /// services.AddFeishuApp(configure =>
-    /// {
-    ///     config.AddDefaultApp("default", "cli_xxx", "dsk_xxx");
-    ///     config.AddApp("hr-app", "cli_yyy", "dsk_yyy", opt =>
-    ///     {
-    ///         opt.TimeoutSeconds = 45;
-    ///         opt.HttpRetry.MaxAttempts = 5;
-    ///     });
-    /// });
-    /// </code>
+    /// 声明式配置入口，用法见 <see cref="FeishuAppConfigBuilder"/>。
     /// </remarks>
 #if NET6_0_OR_GREATER
     [RequiresUnreferencedCode("反射式配置绑定（ConfigurationBinder.Bind）在裁剪下无法静态分析配置类型成员")]
@@ -233,7 +199,7 @@ public static class FeishuMultiAppExtensions
         configure(builder);
         var configs = builder.Build();
 
-        // 委托给 List<FeishuAppConfig> 重载，统一执行验证 + 基础服务注册 + 核心服务注册流程
+        // 统一走 List 重载，避免两条注册链漂移。
         return services.AddFeishuApp(configs);
     }
 
@@ -246,16 +212,7 @@ public static class FeishuMultiAppExtensions
     /// <exception cref="ArgumentNullException">当参数为null时抛出</exception>
     /// <exception cref="InvalidOperationException">当配置无效时抛出</exception>
     /// <remarks>
-    /// 使用已构建好的配置列表进行注册。
-    /// 配置示例：
-    /// <code>
-    /// var configs = new List&lt;FeishuAppConfig&gt;
-    /// {
-    ///     new FeishuAppConfig { AppKey = "default", AppId = "cli_xxx", AppSecret = "dsk_xxx", IsDefault = true },
-    ///     new FeishuAppConfig { AppKey = "hr-app", AppId = "cli_yyy", AppSecret = "dsk_yyy" }
-    /// };
-    /// services.AddFeishuApp(configs);
-    /// </code>
+    /// 用于以代码构建配置的场景，字段语义见 <see cref="FeishuAppConfig"/>。
     /// </remarks>
 #if NET6_0_OR_GREATER
     [RequiresUnreferencedCode("反射式配置绑定（ConfigurationBinder.Bind）在裁剪下无法静态分析配置类型成员")]
@@ -272,15 +229,13 @@ public static class FeishuMultiAppExtensions
         if (configs == null)
             throw new ArgumentNullException(nameof(configs));
 
-        // 验证并设置默认应用（必须在 AddFeishuAppBaseServices 之前调用）
-        // 原因：AddFeishuAppBaseServices 内部读取 config.IsDefault 决定 AddMudHttpClient 的 setAsDefault 参数。
-        // 若在 IsDefault 未确定时调用，所有 HttpClient 会以 setAsDefault:false 注册，导致默认 IEnhancedHttpClient 未绑定。
+        // 必须先于 AddFeishuAppBaseServices：后者按 IsDefault 决定 setAsDefault，
+        // 未确定时全部 HttpClient 会以 setAsDefault:false 注册，默认 IEnhancedHttpClient 不会被绑定。
         ValidateAndSetDefaultApp(configs);
 
-        // 注册基础服务（HttpClient工厂）
+        // 顺序即契约：基础服务（命名 HttpClient / 认证 API）必须先于核心服务注册（TryAdd 先注册者胜出）。
         services.AddFeishuAppBaseServices(configs);
 
-        // 注册核心服务（应用管理器、默认应用上下文、配置）
         RegisterCoreServices(services, configs);
 
         return services;
@@ -295,11 +250,8 @@ public static class FeishuMultiAppExtensions
     /// <returns>服务集合实例，支持链式调用。</returns>
     /// <exception cref="ArgumentNullException">当参数为 null 时抛出。</exception>
     /// <remarks>
-    /// 允许用户继承 <see cref="FeishuAppManager"/> 并覆盖 <c>CreateAppContext</c> 方法，
-    /// 以支持自定义 <see cref="IFeishuAppContext"/> 实现（如添加审计日志、动态配置热更新等）。
-    /// <code>
-    /// services.AddFeishuApp&lt;CustomFeishuAppManager&gt;(configs);
-    /// </code>
+    /// 允许继承 <see cref="FeishuAppManager"/> 并覆盖 <c>CreateAppContext</c>，
+    /// 以提供自定义 <see cref="IFeishuAppContext"/> 实现（审计日志、动态配置等）。
     /// </remarks>
 #if NET6_0_OR_GREATER
     [RequiresUnreferencedCode("反射式配置绑定（ConfigurationBinder.Bind）在裁剪下无法静态分析配置类型成员")]
@@ -324,33 +276,22 @@ public static class FeishuMultiAppExtensions
         ValidateAndSetDefaultApp(configs);
         services.AddFeishuAppBaseServices(configs);
 
-        // 注册自定义 AppManager 类型（覆盖默认的 FeishuAppManager 注册）
+        // 自定义 AppManager 覆盖默认注册，构造参数与 FeishuAppManager 一致。
         services.AddSingleton<IFeishuAppManager>(sp =>
             (TAppManager)ActivatorUtilities.CreateInstance(sp, typeof(TAppManager), configs, sp.GetRequiredService<ILogger<TAppManager>>()));
 
-        // 注册默认应用上下文、配置、令牌管理器解析器、桥接注册等
         RegisterCoreServicesWithoutAppManager(services, configs);
 
         return services;
     }
 
     /// <summary>
-    /// 注册核心服务（应用管理器、令牌管理器解析器、默认应用上下文、配置、令牌刷新注册、桥接注册）
+    /// 注册核心服务（应用管理器、令牌管理器解析器、默认应用上下文、配置、桥接注册）
     /// </summary>
     /// <param name="services">服务集合</param>
     /// <param name="configs">应用配置列表</param>
     /// <param name="configuration">可选的 IConfiguration 实例，用于绑定 IOptionsMonitor 支持</param>
     /// <param name="sectionName">配置节名称，当提供 configuration 时使用</param>
-    /// <remarks>
-    /// 注册内容包括：
-    /// <list type="bullet">
-    ///   <item><see cref="IFeishuAppManager"/> - 飞书应用管理器（单例）</item>
-    ///   <item><see cref="IFeishuTokenManagerResolver"/> - 令牌管理器解析器（推荐的多应用令牌访问方式）</item>
-    ///   <item><see cref="IFeishuAppContext"/> - 默认应用上下文</item>
-    ///   <item>桥接注册 - 将默认应用的令牌管理器暴露到 DI（向后兼容，仅默认应用）</item>
-    ///   <item>FeishuTokenRegistrationService - 令牌注册托管服务（NET6+，启动时注册令牌到后台刷新服务）</item>
-    /// </list>
-    /// </remarks>
 #if NET6_0_OR_GREATER
     [RequiresUnreferencedCode("反射式配置绑定（ConfigurationBinder.Bind）在裁剪下无法静态分析配置类型成员")]
 #endif
@@ -360,16 +301,14 @@ public static class FeishuMultiAppExtensions
     private static void RegisterCoreServices(IServiceCollection services, List<FeishuAppConfig> configs, IConfiguration? configuration = null, string? sectionName = null)
     {
 #if NET6_0_OR_GREATER
-        // NET6+：使用 FeishuTokenRegistrationService（IHostedService）在应用启动时注册令牌
+        // net6+：由 FeishuTokenRegistrationService（IHostedService）在启动时注册令牌管理器。
         services.AddSingleton<FeishuAppManager>(sp => new FeishuAppManager(
             sp,
             configs,
             sp.GetRequiredService<ILogger<FeishuAppManager>>()));
 #else
-        // netstandard2.0：没有 IHostedService 生命周期，在 FeishuAppManager 工厂中注册令牌。
-        // 仅在首次访问默认应用时注册其令牌管理器（通过 GetDefaultApp 触发懒加载）——
-        // 调用 GetAllApps() 强制创建所有应用与懒加载策略不一致。
-        // 其余应用的令牌管理器在运行时按需注册（调用方通过 GetApp 触发懒加载后再注册到刷新服务）。
+        // netstandard2.0 无 IHostedService 生命周期：在工厂内注册令牌，且只注册默认应用
+        // （GetAllApps() 会强制实例化全部应用，破坏懒加载）；其余应用在运行时按需注册。
         services.AddSingleton<FeishuAppManager>(sp =>
         {
             var appManager = new FeishuAppManager(
@@ -380,8 +319,6 @@ public static class FeishuMultiAppExtensions
             var refreshService = sp.GetService<ITokenRefreshBackgroundService>();
             if (refreshService != null)
             {
-                // REG-03 修复：仅注册默认应用的令牌管理器（触发默认应用懒加载），
-                // 其余应用在运行时按需注册，保持与 NET6+ 懒加载策略一致。
                 try
                 {
                     var defaultApp = appManager.GetDefaultApp();
@@ -390,12 +327,11 @@ public static class FeishuMultiAppExtensions
                 }
                 catch (InvalidOperationException)
                 {
-                    // 默认应用尚未配置或创建失败时忽略，令牌将退化为懒加载刷新
+                    // 默认应用尚未配置或创建失败时忽略，令牌退化为懒加载刷新。
                 }
             }
             else
             {
-                // netstandard2.0 路径下 ITokenRefreshBackgroundService 未注册时发出警告。
                 Console.Error.WriteLine(
                     "[MudFeishu] 警告：ITokenRefreshBackgroundService 未注册，令牌将不会进行后台主动刷新。" +
                     "请在 AddFeishuApp 之前调用 AddTokenRefreshBackgroundService() 注册后台刷新服务，" +
@@ -405,9 +341,7 @@ public static class FeishuMultiAppExtensions
             return appManager;
         });
 #endif
-        // 桥接注册：将 FeishuAppManager 具体类型映射到 IFeishuAppManager 接口，
-        // 确保通过 GetRequiredService<IFeishuAppManager>() 与 GetRequiredService<FeishuAppManager>() 返回同一单例实例，
-        // 便于测试与需要调用 FeishuAppManager 特有方法（如 RemoveApp override）的场景访问具体类型。
+        // 具体类型与接口必须解析到同一单例（测试与 FeishuAppManager 特有方法依赖具体类型）。
         services.AddSingleton<IFeishuAppManager>(sp => sp.GetRequiredService<FeishuAppManager>());
 
         RegisterCoreServicesWithoutAppManager(services, configs, configuration, sectionName);
@@ -425,14 +359,9 @@ public static class FeishuMultiAppExtensions
 #endif
     private static void RegisterCoreServicesWithoutAppManager(IServiceCollection services, List<FeishuAppConfig> configs, IConfiguration? configuration = null, string? sectionName = null)
     {
-        // 默认应用上下文桥接为「解析桥接」（转发代理），
-        // 与下方三种令牌管理器桥接（ITenantTokenManager / IAppTokenManager / IFeishuUserTokenManager）
-        // 保持同一语义：每次成员访问现取当前默认应用。
-        // 实例桥接下工厂委托返回 GetDefaultApp() 的实例快照并被容器永久缓存——
-        // SetDefaultApp 后注入方继续使用旧应用的 Config/令牌/认证客户端（跨应用凭据误用），
-        // 热更新重建默认应用后注入方持有已入退休队列、宽限期后被 Dispose 的上下文（ODE）。
-        // ForwardDefaultAppContext=false 可回退实例快照语义（仅当宿主把注入的 IFeishuAppContext
-        // 强转为具体 FeishuAppContext 时才需要），见 FeishuAppOptions。
+        // 必须是转发代理而不是实例快照：工厂结果会被容器永久缓存，SetDefaultApp 后注入方会继续
+        // 使用旧应用的凭据（跨应用误用），热更新后还会持有已 Dispose 的上下文。
+        // 仅当宿主需要把 IFeishuAppContext 强转为具体 FeishuAppContext 时才置 ForwardDefaultAppContext=false。
         services.AddSingleton<IFeishuAppContext>(sp =>
         {
             var appManager = sp.GetRequiredService<IFeishuAppManager>();
@@ -442,12 +371,10 @@ public static class FeishuMultiAppExtensions
                 : (IFeishuAppContext)appManager.GetDefaultApp();
         });
 
-        // 配置快照只经 IOptions<List<FeishuAppConfig>> 提供（下方 Configure/PostConfigure 链）。
-        // 不再把可变的 List 实例注册成服务：它绕过热更新、与 IOptions 形成第二个真相源。
+        // 配置快照只经 IOptions<List<FeishuAppConfig>> 提供：注册可变 List 实例会绕过热更新，
+        // 与 IOptions 形成第二个真相源。
 
-        // 注册 IOptions/IOptionsMonitor 绑定链路：
-        // - 当提供 IConfiguration 时，使用配置节绑定以支持热更新（IOptionsMonitor<List<FeishuAppConfig>>）
-        // - 当未提供 IConfiguration（如代码配置模式）时，回退到闭包绑定
+        // 有 IConfiguration 走配置节绑定（支持热更新），否则回退闭包绑定。
         if (configuration != null && sectionName != null)
         {
             services.Configure<List<FeishuAppConfig>>(configuration.GetSection(sectionName));
@@ -461,37 +388,14 @@ public static class FeishuMultiAppExtensions
             });
         }
 
-        // PostConfigure：统一执行 IsDefault 自动推断逻辑。
-        // 此逻辑对 IConfiguration 绑定路径是必需的（该路径不调用 ValidateAndSetDefaultApp）。
-        // 对直接传入 List<FeishuAppConfig> 的路径，ValidateAndSetDefaultApp 已执行相同推断，此处为幂等操作（无害重复）。
-        //
-        // 热更新语义：
-        // PostConfigure 保证 IOptions<IList<FeishuAppConfig>> 消费方（含 FeishuAppManager 的
-        // OnChange 回调）看到的配置已完成默认应用推断。
-        // FeishuAppManager 现已在构造时订阅 IOptionsMonitor<List<FeishuAppConfig>>.OnChange
-        // （受 FeishuAppOptions.EnableConfigReload 控制，默认 true），按 AppKey 计算差异并增量应用：
-        //   - 新增应用 → RegisterApp（触发 Added）
-        //   - 更新应用 → 重建 FeishuAppContext 后 RegisterApp（触发 Updated），旧上下文延迟回收
-        //   - 删除应用 → RemoveApp（触发 Removed），默认应用自动提升
-        // 令牌热迁移：per-app 存储键含 appKey 维度（feishu:{appKey}:token:*），存储后端独立于上下文实例，
-        // 重建后可从既有令牌恢复，无需额外逻辑。
-        // 若需回到「配置变更需重启」的旧语义，设置 FeishuAppOptions.EnableConfigReload = false。
+        // IsDefault 推断必须在每次选项重建时重跑：IConfiguration 绑定路径不经过
+        // ValidateAndSetDefaultApp，而所有消费方（含 FeishuAppManager 的 OnChange 回调）
+        // 都必须看到已完成推断的配置。直接传 List 的路径此处是幂等重复。
         services.PostConfigure<List<FeishuAppConfig>>(options =>
         {
-            // 热更链补齐旧扁平键回填，使启动链（AddFeishuApp 中的 section.Bind + 回填）
-            // 与热更链（IOptionsMonitor<List<FeishuAppConfig>> 重建）行为一致。
-            //
-            // 背景：启动链在 AddFeishuApp 里显式调用 configs[i].ApplyLegacyFlatKeys(children[i])，
-            // 而热更链只经过上面的 Configure<List<FeishuAppConfig>>(IConfiguration) —— 不回填。
-            // 结果是「首次热更即以默认值重建上下文」，旧扁平键（TimeOut / RetryCount /
-            // CircuitBreaker* 等）的兼容读取静默失效。
-            //
-            // 为什么放在 PostConfigure 而不是把 Configure(IConfiguration) 改写成手写委托：
-            // Configure<T>(IConfiguration) 重载内部经 OptionsBuilder.Bind 注册了
-            // IConfigurationChangeTokenSource，手写委托**不会**注册它 —— 那会让热更新整体静默失效
-            // （远比丢回填严重）。PostConfigure 在每次选项重建时都会重跑，语义完整且 diff 最小。
-            //
-            // 与下方 IsDefault 推断可安全共存：ApplyLegacyFlatKeys 仅在嵌套值为默认时才覆盖。
+            // 热更链必须重放扁平旧键回填（Configure<T>(IConfiguration) 只做绑定）。
+            // 不能改写成手写委托：那会丢掉 OptionsBuilder.Bind 注册的 IConfigurationChangeTokenSource，
+            // 使热更新整体失效。ApplyLegacyFlatKeys 仅在嵌套值为默认时覆盖，与下方推断可共存。
             if (configuration != null && sectionName != null)
             {
                 var legacySection = configuration.GetSection(sectionName);
@@ -502,7 +406,6 @@ public static class FeishuMultiAppExtensions
                 }
             }
 
-            // AppKey 为 "default" 时自动设置 IsDefault=true
             foreach (var config in options)
             {
                 if (config.AppKey.Equals("default", StringComparison.OrdinalIgnoreCase))
@@ -511,27 +414,18 @@ public static class FeishuMultiAppExtensions
                 }
             }
 
-            // 如果没有指定默认应用，设置第一个为默认
             if (options.Count > 0 && !options.Any(c => c.IsDefault))
             {
                 options[0].IsDefault = true;
             }
         });
 
-        // 注册令牌管理器解析器（多应用模式下获取令牌管理器的推荐方式）
+        // 多应用模式下获取令牌管理器的推荐入口。
         services.TryAddSingleton<IFeishuTokenManagerResolver, FeishuTokenManagerResolver>();
 
-        // FeishuTokenRegistrationService 在 AddFeishuAppBaseServices 中注册，
-        // 确保在 TokenRefreshBackgroundService 之前启动，避免误报"未注册任何令牌管理器"警告。
-
-        // 桥接注册（向后兼容）：将默认应用的令牌管理器暴露到 DI 容器。
-        // 注意：仅暴露默认应用的令牌管理器，非默认应用请使用 IFeishuTokenManagerResolver。
-        // 使用 TryAddSingleton 确保不覆盖应用层的自定义注册。
-        //
-        // 桥接为「解析桥接」（转发代理）：工厂委托仅在首次解析时执行、实例会被容器永久缓存——
-        // 热更新重建默认应用后注入方持已释放管理器（ODE），SetDefaultApp 后注入方继续返回旧应用令牌（凭据串号）。
-        // 代理每次成员调用现取当前默认应用的管理器，代理本身无状态、无资源、Dispose 为 no-op。
-        // 实现见 MultiApp/ForwardingTokenManagerProxies.cs。
+        // 桥接注册（向后兼容）：把默认应用的令牌管理器暴露到 DI，非默认应用走 IFeishuTokenManagerResolver。
+        // 必须同样是转发代理：实例快照会被永久缓存，SetDefaultApp 后注入方会继续拿到旧应用的令牌，
+        // 热更新后还会持有已释放的管理器。TryAdd 保证不覆盖宿主自定义注册。
         services.TryAddSingleton<ITenantTokenManager>(sp =>
             new ForwardingTenantTokenManager(
                 () => sp.GetRequiredService<IFeishuTokenManagerResolver>().GetTenantTokenManager()));
@@ -555,16 +449,12 @@ public static class FeishuMultiAppExtensions
         if (configs.Count == 0)
             throw new InvalidOperationException("至少需要配置一个飞书应用");
 
-        // MA-05 设计：重复 AppKey 不在验证阶段抛异常，改由 FeishuAppManager 构造函数记录警告日志
-        // 并按"后注册覆盖先注册"语义处理，避免静默覆盖导致配置错误难以排查。
-        // 此处仅校验单条配置的合法性（AppKey/AppId/AppSecret 非空等），跨配置的重复检查交由 FeishuAppManager。
-        // 验证所有配置
+        // 跨配置的重复 AppKey 不在此校验：由 FeishuAppManager 记录警告并按"后注册覆盖先注册"处理。
         foreach (var config in configs)
         {
             config.Validate();
         }
 
-        // 自动推断默认应用：AppKey 为 "default" 时自动设置 IsDefault=true
         foreach (var config in configs)
         {
             if (config.AppKey.Equals("default", StringComparison.OrdinalIgnoreCase))
@@ -573,15 +463,13 @@ public static class FeishuMultiAppExtensions
             }
         }
 
-        // 按 AppKey 去重（保留最后一个），用于后续默认应用数量检查。
-        // MA-05 设计：重复 AppKey 由 FeishuAppManager 构造函数记录警告 + 后注册覆盖先注册处理，
-        // 此处不应因重复 AppKey 触发"多个 IsDefault=true"异常（重复的 config 在运行时会被覆盖）。
+        // 先按 AppKey 去重（保留最后一个）再数默认应用：重复项在运行时会被覆盖，
+        // 不应因此触发"多个 IsDefault=true"。
         var dedupedConfigs = configs
             .GroupBy(c => c.AppKey, StringComparer.Ordinal)
             .Select(g => g.Last())
             .ToList();
 
-        // 如果没有指定默认应用，设置第一个为默认
         var defaultAppCount = dedupedConfigs.Count(c => c.IsDefault);
         if (defaultAppCount == 0)
         {
@@ -594,9 +482,6 @@ public static class FeishuMultiAppExtensions
                 $"检测到多个 IsDefault=true 的应用（{string.Join(", ", defaultAppKeys)}），仅允许一个默认应用。请确保只有一个应用标记为 IsDefault=true。");
         }
 
-        // 多应用模式下，弹性策略不一致的信息由 FeishuAppManager.WarnResilienceConfigMismatch 统一发出（运行时，使用 ILogger）。
-        // v1.1 修复 P1：此前此处使用 Console.Error.WriteLine 发出重复警告，与 FeishuAppManager 的日志重复触发。
-        // 已移除此处的 Console.Error.WriteLine 警告，保留 FeishuAppManager 中更全面的运行时日志（覆盖所有弹性参数）。
-        // P1-4 修复：Per-App 弹性策略已启用，不同应用的配置不再被忽略，日志级别从 Warning 降为 Information。
+        // 弹性策略不一致的告警由 FeishuAppManager.WarnResilienceConfigMismatch 在运行时统一发出。
     }
 }

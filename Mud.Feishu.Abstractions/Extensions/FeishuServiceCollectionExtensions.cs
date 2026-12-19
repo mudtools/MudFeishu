@@ -47,7 +47,7 @@ public static class FeishuServiceCollectionExtensions
         {
             var cfgSection = configuration.GetSection(section);
             cfgSection.Bind(options);
-            // R4：配置 JSON 兼容——扁平 TimeOut/Retry*/CircuitBreaker* 回填嵌套属性
+            // 扁平旧键（TimeOut/Retry*/CircuitBreaker*）回填嵌套属性，兼容历史配置
             var children = cfgSection.GetChildren().ToList();
             for (var i = 0; i < children.Count && i < options.Count; i++)
                 options[i].ApplyLegacyFlatKeys(children[i]);
@@ -78,10 +78,11 @@ public static class FeishuServiceCollectionExtensions
 
 
     /// <summary>
-    /// 飞书域名单（增量注入，不覆盖宿主已注册的域名——与上游 <c>UrlValidator.AddAllowedDomain</c>
-    /// 的并集语义一致；整体替换语义会静默丢弃宿主在
-    /// AddFeishuApp 之前注册的自定义域名）。
+    /// 飞书域名单。
     /// </summary>
+    /// <remarks>
+    /// 只能增量注入：整体替换会静默丢弃宿主在 <c>AddFeishuApp</c> 之前注册的自定义域名。
+    /// </remarks>
     private static readonly string[] FeishuAllowedDomains =
     [
         "open.feishu.cn",
@@ -108,20 +109,14 @@ public static class FeishuServiceCollectionExtensions
             UrlValidator.AddAllowedDomain(domain);
         }
 
-        // 带 appKey 的切换入口在「未注册 IAppAccessAuthorizer」时默认拒绝（调用时抛 InvalidOperationException）。
-        // 涉及两处守卫一致的入口：生成类的 UseAppScope(appKey)，以及本 SDK 内部多应用切换入口
-        // （IAppContextHolder.SwitchToApp(appKey, appManager, sp)）。
-        // 默认授权器为「注册表白名单」语义——谓词经 IFeishuAppManager.HasApp 动态判定，AddApp 运行时
-        // 新增的应用即时获得授权；宿主可先注册更严格的 IAppAccessAuthorizer 实现（TryAdd 语义：
-        // 先注册者胜出）实现租户级授权。注意：该判定是静态的、不感知调用主体——
-        // appKey 来源于外部请求参数时，宿主必须替换为绑定主体的授权器。
+        // 未注册 IAppAccessAuthorizer 时，带 appKey 的切换入口一律拒绝（抛 InvalidOperationException）。
+        // 默认实现是白名单谓词（HasApp 动态判定，AddApp 新增应用即时获授权），但它不感知调用主体：
+        // appKey 来源于外部请求参数时，宿主必须在 AddFeishuApp 之前注册绑定主体的授权器（TryAdd：先注册者胜出）。
         services.TryAddSingleton<IAppAccessAuthorizer>(sp =>
             AppKeyAllowListAuthorizer.FromPredicate(appKey => sp.GetRequiredService<IFeishuAppManager>().HasApp(appKey)));
 
-        // 校验重复 AppKey，避免命名 HttpClient 重复注册导致的静默覆盖。
-        // FeishuAppManager 构造函数仅发出警告（保持覆盖语义），但 HttpClient 层重复注册会
-        // 导致 EnhancedHttpClientFactoryOptions.ClientFactories 同名键覆盖，行为不可预测。
-        // 此处在注册阶段即抛出异常，使配置错误快速失败。
+        // 重复 AppKey 必须在注册期失败：命名 HttpClient 的同名键会覆盖
+        // EnhancedHttpClientFactoryOptions.ClientFactories，行为不可预测。
         var duplicateAppKey = configs.GroupBy(c => c.AppKey, StringComparer.Ordinal)
             .FirstOrDefault(g => g.Count() > 1);
         if (duplicateAppKey != null)
@@ -138,15 +133,12 @@ public static class FeishuServiceCollectionExtensions
             var baseAddress = config.BaseUrl ?? Consts.DefaultFeishuBaseUrl;
             bool allowCustomBaseUrl = config?.AllowCustomBaseUrl ?? false;
             var timeOut = config?.TimeoutSeconds ?? 30;
-            // 显式标记默认应用：AddMudHttpClient 内部 setAsDefault=true 时强制覆盖 IEnhancedHttpClient 默认注册，
-            // setAsDefault=false 时使用 TryAddTransient（已注册则跳过）。
-            // 若不传该参数（默认 false），默认 IEnhancedHttpClient 将隐式绑定到 configs 列表中的第一个 AppKey，
-            // 而非 IsDefault=true 的应用。故显式传入，确保默认 HttpClient 与 IsDefault=true 严格对应。
+            // 必须显式传 setAsDefault：省略时默认 IEnhancedHttpClient 隐式绑定 configs[0]，
+            // 而不是 IsDefault=true 的应用。
             bool isDefault = config!.IsDefault;
 
-            // 令牌恢复由 FeishuAppManager.CreateAppContext 中创建的 TokenRecoveryEnhancedClient 实现，
-            // 不再需要在 Handler 管道中注册 LazyFeishuTokenRecoveryHandler。
-            // 这消除了 IFeishuAppManager 构造期间的循环依赖问题。
+            // 令牌恢复由 TokenRecoveryEnhancedClient 承担；在 Handler 管道注册恢复器会造成
+            // IFeishuAppManager 构造期循环依赖。
             var httpClientBuilder = services.AddMudHttpClient(
                 clientName,
                 client =>
@@ -157,26 +149,13 @@ public static class FeishuServiceCollectionExtensions
                     client.Timeout = TimeSpan.FromSeconds(timeOut);
                 },
                 setAsDefault: isDefault);
-            // TracingDelegatingHandler 已由 AddMudHttpClient 内部通过
-            // httpClientBuilder.AddHttpMessageHandler(() => new TracingDelegatingHandler()) 注册，
-            // 无需在此重复链式调用。重复注册会导致同一 named client 的 HttpMessageHandlerBuilderActions
-            // 包含两个 TracingDelegatingHandler 工厂委托，在批量测试场景下触发
-            // "The 'InnerHandler' property must be null" 异常（HttpMessageHandlerBuilder 禁止复用 DelegatingHandler）。
+            // 禁止重复注册 TracingDelegatingHandler（AddMudHttpClient 内部已挂）：
+            // 同一 named client 出现两个工厂委托时会抛 "The 'InnerHandler' property must be null"。
 
-            // BaseUrl / TimeOut 热更新。
-            // 上面注册委托捕获的是**注册期**快照，而 IHttpClientFactory 的命名客户端配置委托虽然每次
-            // CreateClient 都会执行，却不会重新读取最新配置 —— 因此 IConfiguration 变更后 BaseUrl 仍为旧值
-            // （多区域切换 feishu.cn ↔ larksuite.com 只能靠重启）。
-            // 这里追加一个带 IServiceProvider 的配置动作（官方支持的 DI 感知配置入口），
-            // 在每次 CreateClient 时从 IOptionsMonitor<List<FeishuAppConfig>> 读取**当前**配置，
-            // 仅在发生实际变化时覆盖 BaseAddress / Timeout，从而让热更新链路真正贯通到命名客户端。
-            //
-            // 热更新语义为「每次 CreateClient 重跑本配置委托」，而非「克隆客户端实例」：
-            // 本委托每次调用都重新读取 IOptionsMonitor 的当前配置，从而把 BaseUrl / TimeOut 变更
-            // 传导到后续新建的客户端；命名客户端的 handler 管道仍由注册期配置决定。
-            // 组件 3.0.9 起 TokenRecoveryEnhancedClient 已重写内部 CreateWithBaseAddress，
-            // WithBaseAddress(...) 返回同类型实例（令牌恢复能力不再丢失），需要「克隆并换基地址」
-            // 的语义时可用该入口；但它同样不会重读配置，故不能替代下方每请求热更新路径。
+            // BaseUrl / Timeout 热更新。
+            // 每次 CreateClient 都重读 IOptionsMonitor 并在值变化时覆盖：注册期委托捕获的是快照，
+            // 不重读会让 BaseUrl/Timeout 的配置变更对新建客户端失效。
+            // 本路径只覆盖新建客户端；命名客户端的 handler 管道仍由注册期配置决定。
             httpClientBuilder.ConfigureHttpClient((sp, client) =>
             {
                 var latest = ResolveLatestAppConfig(sp, appKey);
@@ -221,13 +200,8 @@ public static class FeishuServiceCollectionExtensions
             });
         }
 
-        // P1-4: 注册 per-app 弹性策略解析器，使不同应用可使用独立的重试/超时/熝断配置。
-        // DefaultHttpRequestExecutor 优先使用 per-app 解析器，未命中时回退到全局解析器（defaultConfig 配置）。
-        //
-        // 选项工厂读取**当前**配置（IOptionsMonitor）而非注册期快照 `configs`，
-        // 否则配置热更新后「新增应用」永远拿不到 per-app 弹性策略（只能落到全局回退）。
-        // 解析器内置配置变更订阅（策略指纹 diff 失效缓存，无需进程重启），且 per-app 命名客户端
-        // 不参与全局 client 缓存指纹，弹性参数热更新不会被连带失效。
+        // per-app 弹性策略解析器：DefaultHttpRequestExecutor 优先命中本解析器，未命中回退全局策略。
+        // 工厂必须读 IOptionsMonitor 而非注册期快照，否则热更新新增的应用只能落到全局回退。
         services.TryAddSingleton<IAppResiliencePolicyResolver>(sp =>
         {
             var logger = sp.GetService<ILogger<AppResiliencePolicyResolver>>();
@@ -236,21 +210,16 @@ public static class FeishuServiceCollectionExtensions
                 logger);
         });
 
-        // 注册 IFeishuAuthentication 的源生成实现。
-        // FeishuAppManager.CreateAppContext 经 GetRequiredService<IFeishuAuthentication>() 获取认证 API，
-        // 若未调用生成器产出的注册扩展（HttpClientApiExtensions.AddAuthenticationWebApiHttpClient），
-        // 任何触发应用上下文创建的路径都会抛 "No service for type 'IFeishuAuthentication' has been registered."
-        // ——「多应用上下文」这条核心链路完全不可达。
-        // 必须放在 AddMudHttpClient 循环之后：该扩展内部用 TryAdd 注册 IHttpRequestExecutor / IBaseHttpClient，
-        // 先注册者胜出，需保证 AddMudHttpClient 的 DI 装配版本优先。
+        // 必须放在上面的 AddMudHttpClient 循环之后：本扩展用 TryAdd 注册
+        // IHttpRequestExecutor / IBaseHttpClient，AddMudHttpClient 的装配必须优先。
+        // FeishuAppManager.CreateAppContext 依赖 IFeishuAuthentication，缺失时应用上下文创建直接失败。
         services.AddAuthenticationWebApiHttpClient();
 
-        // 注册统一的飞书 HTTP 客户端工厂，收敛 CreateAppContext 内的散装装配。
+        // 统一的飞书 HTTP 客户端工厂（FeishuAppManager 创建应用上下文时使用）。
         services.TryAddSingleton<IFeishuHttpClientFactory, FeishuHttpClientFactory>();
 
-        // 注册 per-app 认证 API 工厂。
-        // 使认证/取令牌请求使用本应用的命名 HttpClient（per-app 端点），而非默认应用端点。
-        // 若 AOT 门禁不允许 ActivatorUtilities，设 FeishuAppOptions.EnablePerAppAuthenticationClient=false 降级。
+        // per-app 认证 API 工厂：取令牌请求走本应用的命名 HttpClient，而非默认应用端点。
+        // AOT 场景不允许 ActivatorUtilities 时，置 FeishuAppOptions.EnablePerAppAuthenticationClient=false 降级。
         services.TryAddSingleton<IFeishuAuthenticationFactory, PerAppFeishuAuthenticationFactory>();
 
         // 注册多应用管理器行为选项（EnableConfigReload 默认 true，支持配置节覆盖）。
@@ -260,59 +229,42 @@ public static class FeishuServiceCollectionExtensions
         // 同时注册 IOptions<JsonSerializerOptions>，与生成器构造函数契约对齐
         services.TryAddSingleton<IOptions<System.Text.Json.JsonSerializerOptions>>(sp => Microsoft.Extensions.Options.Options.Create(sp.GetRequiredService<System.Text.Json.JsonSerializerOptions>()));
 
-        // 把 SDK 的两个源生成上下文接入组件 IOptions<JsonSerializerOptions> 管道：
-        // FeishuApiResultJsonContext（响应包装 + 认证 DTO）与 FeishuJsonContext（事件/Webhook 类型）。
-        // AddMudHttpClientJsonContexts 仅在 net8+ 提供（组件侧位于 #if NET8_0_OR_GREATER 块内），
-        // 低 TFM 必须跳过，否则编译失败。
-        // 顺序语义：该入口按传入顺序前置到解析器链首，**后传入者优先**；两上下文覆盖的类型
-        // 互不重叠（事件类型 vs 响应包装/DTO），故先基础事件类型、后结果包装类型。
+        // 接入 SDK 的两个源生成上下文：FeishuJsonContext（事件/Webhook）与
+        // FeishuApiResultJsonContext（响应包装 + 认证 DTO）。
+        // AddMudHttpClientJsonContexts 仅 net8+ 提供，低 TFM 必须跳过，否则编译失败。
+        // 顺序语义：后传入者优先；两上下文类型互不重叠，故先事件类型、后结果包装类型。
 #if NET8_0_OR_GREATER
         services.AddMudHttpClientJsonContexts(
             FeishuJsonContext.Default,
             FeishuApiResultJsonContext.Default);
 #endif
 
-        // 使用条件检测避免覆盖用户已配置的 IMemoryCache 选项（如容量限制）。
-        // AddMemoryCache() 会无条件注册 IOptions<MemoryCacheOptions> 配置委托，
-        // 可能覆盖用户在 ConfigureServices 中通过 AddMemoryCache(options => { ... }) 设置的配置。
-        // TryAddMemoryCache() 是 .NET 9+ API，此处使用 Any 检测以兼容 netstandard2.0/net6.0/net8.0。
+        // 用 Any 检测而非 AddMemoryCache()：后者会无条件注册 IMemoryCache 选项委托，
+        // 覆盖宿主的容量配置（TryAddMemoryCache 是 .NET 9+ API，低 TFM 不可用）。
         if (!services.Any(s => s.ServiceType == typeof(IMemoryCache)))
         {
             services.AddMemoryCache();
         }
 
-        // 注意：必须先注册飞书用户上下文，再调用 AddTokenProvider()。
-        // 原因：AddTokenProvider() 内部会 TryAddSingleton<ICurrentUserContext, DefaultCurrentUserContext<CurrentUserInfo>>(),
-        // 若先调用，飞书的桥接注册会因 TryAddSingleton 语义（已存在则跳过）而失效，导致两个上下文实例状态不共享。
+        // 必须先于 AddTokenProvider()：它内部 TryAddSingleton<ICurrentUserContext>，
+        // 先注册会让飞书桥接失效，两个上下文实例状态不再共享。
         services.TryAddSingleton<IFeishuCurrentUserContext, DefaultFeishuCurrentUserContext>();
         services.TryAddSingleton<ICurrentUserContext>(sp => sp.GetRequiredService<IFeishuCurrentUserContext>());
         services.AddTokenProvider();
 
-        // 注册 IAppContextHolder，供生成的 TokenManager 模式实现类构造函数注入。
-        // 代码生成器 ConstructorGenerator 在 TokenManager 模式下生成必需的 IAppContextHolder 构造函数参数（无默认值），
-        // 若未注册此服务，DI 容器解析任何飞书 API 接口时将抛出 InvalidOperationException。
-        // AddTokenProvider() 仅注册 ITokenProvider 和 ICurrentUserContext，不包含 IAppContextHolder。
-        // 默认持有器为 AsyncLocalAppContextSwitcher。宿主自定义 IAppContextHolder 时，
-        // 上游 DelegatingAppContextHolder 适配器有两条边界：
-        // ① Current 初始为 init 值（不可空），适配器**不支持**对初始持有器做写入适配；
-        // ② 自定义持有器必须为单例，且须在首次访问应用上下文之前完成注册（晚于首次访问则适配器已固化默认实例）。
+        // 生成的 TokenManager 模式实现类构造函数必需 IAppContextHolder（无默认值），
+        // 缺失时解析任何飞书 API 接口都会抛 InvalidOperationException；AddTokenProvider() 不注册它。
+        // 宿主自定义时：须为单例，且必须在首次访问应用上下文之前完成注册（适配器会固化当时的实例）。
         services.TryAddSingleton<IAppContextHolder, AsyncLocalAppContextSwitcher>();
 
-        // 应用键上下文访问器默认实现：AsyncLocal（Webhook 请求级）优先 + 连接级提供者兜底（WebSocket）。
-        // 由基础层统一注册，使两个通道模块不必再用 TryAdd 争抢同一接口（先注册者胜出会让另一通道
-        // 的 CurrentAppKey 恒空）；通道侧只注册自己的写入方 / IAppKeyFallbackProvider。
-        // 宿主自定义 IAppKeyAccessor 时 TryAdd 语义保证其优先。
+        // 基础层统一注册 IAppKeyAccessor（AsyncLocal 优先 + 连接级兜底）：若交给两个通道各自
+        // TryAdd，先注册者胜出会让另一通道的 CurrentAppKey 恒空。宿主自定义实现优先（TryAdd）。
         services.TryAddSingleton<Mud.Feishu.Abstractions.Services.IAppKeyAccessor>(sp =>
             new Mud.Feishu.Abstractions.Services.AppKeyAccessor(
                 sp.GetService<Mud.Feishu.Abstractions.Services.IAppKeyFallbackProvider>()));
 
-        // ITokenStore 注册检测。
-        // 此处使用 Any 检测而非 TryAdd 是为了支持 Redis 预注册场景：
-        // 用户通过 AddRedisTokenStore() 在 AddFeishuApp 之前注册自定义 ITokenStore，
-        // 此处检测到已注册则跳过默认的 FeishuTokenStore。
-        // RedisFeishuServiceBuilderExtensions 已通过抛出异常阻止"Redis 在 AddFeishuApp 之后调用"的错误顺序。
-        // 注意：多应用场景下 FeishuAppManager.CreateAppContext 会为每个应用创建独立的 per-app FeishuTokenStore 实例，
-        // 此处的 Singleton 注册仅作为单应用模式的向后兼容回退。
+        // 用 Any 检测而非 TryAdd：支持宿主在 AddFeishuApp 之前预注册 ITokenStore（如 Redis）。
+        // 多应用下 CreateAppContext 会为每个应用创建独立 FeishuTokenStore，此处单例仅作单应用回退。
         if (!services.Any(s => s.ServiceType == typeof(ITokenStore)))
         {
             services.AddSingleton<FeishuTokenStore>();
@@ -325,26 +277,14 @@ public static class FeishuServiceCollectionExtensions
             services.AddSingleton<IUserTokenStore>(sp => sp.GetRequiredService<FeishuUserTokenStore>());
         }
 
-        // 注册 IFeishuTokenStoreFactory，替代 FeishuAppManager 中的 is FeishuTokenStore 类型检查。
-        // 默认使用 PerAppFeishuTokenStoreFactory（per-app FeishuTokenStore 实例）；
-        // Redis 等自定义存储通过预注册 PerAppRedisTokenStoreFactory 覆盖（TryAdd 语义：已存在则跳过）。
+        // 两个工厂均为 TryAdd：宿主可预注册（如 PerAppRedisTokenStoreFactory）覆盖默认实现。
         services.TryAddSingleton<IFeishuTokenStoreFactory, PerAppFeishuTokenStoreFactory>();
 
-        // 注册 IFeishuTokenManagerFactory，替代 FeishuAppManager 中直接 new TenantTokenManager(...) 的硬编码方式。
-        // 默认使用 DefaultFeishuTokenManagerFactory。
-        // 自定义实现可通过预注册覆盖（TryAdd 语义：已存在则跳过）。
         services.TryAddSingleton<IFeishuTokenManagerFactory, DefaultFeishuTokenManagerFactory>();
 
-        // 令牌恢复策略（MudHttpTokenRecovery 节）绑定。
-        // 仅调用 AddOptions<T>() 不会绑定任何配置节（该节会被静默忽略、选项恒取默认值），
-        // 故走组件官方入口 AddMudHttpTokenRecoveryFromConfiguration：
-        // ① 绑定面为纯 DTO 投影 TokenRecoveryConfiguration → Apply 逐字段映射（不触碰
-        //    TokenInvalidationDetector 等编程式注入面），反射绑定收敛在组件内，本编译单元
-        //    不再产出 SYSLIB1100/SYSLIB1101；
-        // ② 显式挂接配置变更令牌源 ⇒ 配置重载时 IOptionsMonitor<TokenRecoveryOptions>
-        //    （TokenRecoveryExecutor / FeishuAppManager 经此读取）缓存失效并重跑委托；
-        // ③ 同一入口注册 TokenRecoveryOptionsValidator（非法取值在选项解析期暴露）与可直接
-        //    解析的 TokenRecoveryOptions 实例（兼容以选项为参数的构造函数）。
+        // 令牌恢复策略（MudHttpTokenRecovery 节）。仅 AddOptions<T>() 不绑定配置节，
+        // 必须走组件入口：它完成绑定 + 配置变更令牌源 + 校验器注册，反射绑定收敛在组件内
+        // （本编译单元因此不产出 SYSLIB1100/SYSLIB1101）。
         if (configuration != null)
         {
             services.AddMudHttpTokenRecoveryFromConfiguration(configuration);
@@ -359,24 +299,18 @@ public static class FeishuServiceCollectionExtensions
         }
 
 #if NET6_0_OR_GREATER
-        // FeishuTokenRegistrationService 必须在 TokenRefreshBackgroundService 之前注册为 IHostedService，
-        // 确保应用启动时先注册令牌管理器，再启动后台刷新服务。否则后台服务启动时会误报"未注册任何令牌管理器"。
-        // IHostedService 的 StartAsync 按注册顺序执行，DI 解析在所有注册完成后才发生，因此此处注册顺序不影响依赖解析。
+        // 必须先于 TokenRefreshBackgroundService 注册：IHostedService 按注册顺序启动，
+        // 顺序反了后台服务会误报"未注册任何令牌管理器"（DI 解析发生在全部注册完成之后，不受影响）。
         services.AddHostedService<FeishuTokenRegistrationService>();
 #endif
 
-        // 注册令牌主动刷新后台服务（由 Mud.HttpUtils 提供，按目标框架自动选择实现）。
-        // 该服务此前仅在 Webhook 模块注册，纯 SDK 使用场景下 Token 仅懒加载刷新，
-        // 首次请求延迟增加且无法享受"过期前主动刷新"预热。
-        // 现统一在基础服务中注册，Webhook 模块保留配置覆盖即可。
+        // 主动刷新后台服务（Mud.HttpUtils 提供）：在基础层统一注册，使纯 SDK 场景也具备
+        // 过期前主动刷新；Webhook 模块只需覆盖配置。
         services.AddTokenRefreshBackgroundService();
 
-        // 启用后台刷新服务（Mud.HttpUtils 默认 Enabled=false，需显式启用）
-        // PostConfigure 在选项首次解析时执行一次，无法感知运行时动态移除应用。
-        // 运行时移除全部应用后后台服务仍会运行（但找不到令牌则空转，无功能副作用）。
-        // 为减少不必要的空转，在 PostConfigure 中通过 IServiceProvider 延迟解析 IFeishuAppManager，
-        // 若所有应用已被移除则禁用后台刷新。注意：此检查仅在选项首次解析时生效，
-        // 运行时动态移除应用后如需立即停止后台服务，应调用 ITokenRefreshBackgroundService.StopAsync()。
+        // 组件默认 Enabled=false，仅在存在已配置应用时启用。
+        // 本检查只在选项首次解析时执行一次：运行时移除全部应用不会自动停服，
+        // 需要立即停止时调用 ITokenRefreshBackgroundService.StopAsync()。
         services.AddOptions<TokenRefreshBackgroundOptions>()
             .PostConfigure<IOptions<List<FeishuAppConfig>>>((tokenOptions, appOptions) =>
             {
@@ -401,37 +335,25 @@ public static class FeishuServiceCollectionExtensions
             options.CircuitBreaker.MaxHalfOpenCount = 2;
         });
 
-        // ENH-1：按需为令牌存储工厂叠加加密装饰器。
-        // 必须放在**本方法末尾**——需在 IFeishuTokenStoreFactory 的默认注册（PerAppFeishuTokenStoreFactory）
-        // 以及 Redis 等其他扩展先行注册之后，才能捕获到「最后生效的那个描述符」。
+        // 必须放在本方法末尾：装饰器要捕获"最后生效"的 IFeishuTokenStoreFactory 描述符，
+        // 才能覆盖 Redis 等扩展先行完成的预注册。
         DecorateTokenStoreFactoryForEncryption(services);
 
         return services;
     }
 
     /// <summary>
-    /// ENH-1：把 <see cref="IFeishuTokenStoreFactory"/> 的既有注册包上加密装饰器。
+    /// 把 <see cref="IFeishuTokenStoreFactory"/> 的既有注册包上加密装饰器。
     /// </summary>
     /// <remarks>
-    /// <para>
-    /// 采用「捕获并替换最后一个描述符」的方式而非直接改具体类型：令牌存储工厂的具体实现
-    /// 可能是本包默认的 <c>PerAppFeishuTokenStoreFactory</c>，也可能是
-    /// <c>Mud.Feishu.Redis</c> 在 <c>AddFeishuApp</c> 之前注册的 <c>PerAppRedisTokenStoreFactory</c>，
-    /// 装饰器不需要知道具体类型。
-    /// </para>
-    /// <para>
-    /// 是否真正启用（<see cref="FeishuAppOptions.EnableTokenEncryption"/> 与 <c>IEncryptionProvider</c> 是否注册）
-    /// 在**解析时**判断，因此调用顺序（<c>AddFeishuRedisTokenStore</c> 在 <c>AddFeishuApp</c> 之前/之后）
-    /// 与配置绑定时机都不影响结果。
-    /// </para>
+    /// 捕获并替换最后一个注册描述符，而不是改具体类型：具体实现可能是本包默认的
+    /// <c>PerAppFeishuTokenStoreFactory</c>，也可能是 Redis 扩展预注册的工厂。
+    /// 是否启用加密在解析时判断，故注册顺序与配置绑定时机都不影响结果。
     /// </remarks>
     private static void DecorateTokenStoreFactoryForEncryption(IServiceCollection services)
     {
-        // 幂等守卫：本方法可能被多次装配路径触发（重复 AddFeishuApp / 与 Redis 扩展组合）。
-        // 不幂等会叠两层装饰器 —— 写路径双重加密、读路径单次解密，令牌整体不可用。
-        // 判据不能用「最后描述符的 ImplementationType == EncryptedFeishuTokenStoreFactory」：
-        // 装饰后的注册是**工厂形式**，ImplementationType 恒为 null，该判据永远为假。
-        // 故按集合登记私有标记（标记随 IServiceCollection 走，不跨容器共享）。
+        // 幂等守卫：重复装配会叠两层装饰器（写路径双重加密、读路径单次解密 ⇒ 令牌不可用）。
+        // 判据不能用 ImplementationType（装饰后的注册是工厂形式，其值恒为 null），故用集合级标记。
         if (services.Any(d => d.ServiceType == typeof(TokenStoreFactoryEncryptionMarker)))
         {
             return;
@@ -453,8 +375,7 @@ public static class FeishuServiceCollectionExtensions
             var options = sp.GetService<IOptions<FeishuAppOptions>>()?.Value;
             if (options == null || !options.EnableTokenEncryption)
             {
-                // 非内存存储且未加密时发出告警。
-                // 检测是否使用 Redis 等持久化存储（非 PerAppFeishuTokenStoreFactory 即视为持久化）
+                // 非内存存储（非 PerAppFeishuTokenStoreFactory 即视为持久化）且未加密时告警。
                 if (inner is not PerAppFeishuTokenStoreFactory)
                 {
                     sp.GetService<ILogger<EncryptedFeishuTokenStoreFactory>>()?.LogWarning(
@@ -472,8 +393,7 @@ public static class FeishuServiceCollectionExtensions
                 return inner;
             }
 
-            // EnableTokenEncryption 为启动一次性读取（工厂首次解析时固化），
-            // 运行期修改配置不会生效——输出一次告警使语义显式（工厂为单例，本告警每进程仅一次）。
+            // EnableTokenEncryption 在工厂首次解析时固化，运行期修改不生效，故显式告警一次。
             sp.GetService<ILogger<EncryptedFeishuTokenStoreFactory>>()?.LogWarning(
                 "FeishuAppOptions.EnableTokenEncryption = true（启动一次性读取，工厂首次解析时固化）。" +
                 "运行期修改该配置不会生效，如需变更请重启进程。");
@@ -512,9 +432,6 @@ public static class FeishuServiceCollectionExtensions
     /// <summary>
     /// 加密装饰器已安装的集合级标记（<see cref="DecorateTokenStoreFactoryForEncryption"/> 的幂等判据）。
     /// </summary>
-    /// <remarks>
-    /// 私有嵌套类型：仅存在于 <see cref="IServiceCollection"/> 中充当一次性标记，永不参与解析。
-    /// </remarks>
     private sealed class TokenStoreFactoryEncryptionMarker
     {
     }
@@ -526,15 +443,8 @@ public static class FeishuServiceCollectionExtensions
     /// <param name="appKey">应用唯一标识（严格序数比较）。</param>
     /// <returns>匹配到的配置；未接入配置管线或应用已下线时返回 <c>null</c>。</returns>
     /// <remarks>
-    /// <para>
-    /// 该读取发生在每次 <c>IHttpClientFactory.CreateClient</c> 时（而非注册期），因此能拿到
-    /// <c>IConfiguration</c> 重载后的最新值。成本为一次 OptionsMonitor 缓存读取 + 一次线性遍历
-    /// （应用数量为个位数），且仅在创建客户端时发生，不在请求热路径上。
-    /// </para>
-    /// <para>
-    /// 使用 <see cref="IOptionsMonitor{T}"/> 而非 DI 中的 <c>List&lt;FeishuAppConfig&gt;</c> 单例：
-    /// 后者是注册期快照，热更新不会更新它（见 <c>FeishuMultiAppExtensions.RegisterCoreServicesWithoutAppManager</c>）。
-    /// </para>
+    /// 只在创建客户端时调用，因此能拿到配置重载后的值；不能改用 DI 中的
+    /// <c>List&lt;FeishuAppConfig&gt;</c>，那是注册期快照，热更新不会更新它。
     /// </remarks>
     internal static FeishuAppConfig? ResolveLatestAppConfig(IServiceProvider serviceProvider, string appKey)
     {

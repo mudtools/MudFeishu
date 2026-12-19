@@ -15,6 +15,7 @@ namespace Mud.Feishu.WebSocket.Services;
 /// 经 <c>ResolveAppKeyAndValidate</c> 在启动期校验/回填），非 per-request 上下文。
 /// </summary>
 /// <remarks>
+/// <para>
 /// 回归出处：2026-10-28 审查（E，.docs/AI模块功能缺陷与完整性分析报告-2026-10-28.md §2.6）——
 /// WebSocket 侧不注册 <see cref="IAppKeyAccessor"/>，<c>ConversationalFeishuEventHandler</c> 的
 /// <c>CurrentAppKey</c> 恒空，多应用宿主走 WebSocket 通道全部落入 fail-fast。
@@ -22,8 +23,13 @@ namespace Mud.Feishu.WebSocket.Services;
 /// 与 Webhook 侧的 AsyncLocal 语义不同属<b>有意差异</b>：长连接单通道无请求边界可设。
 /// <see cref="SetAppKey"/>/<see cref="Clear"/> 在连接级常量语义下为空操作（键由连接装配确定，
 /// 不得被运行期改写——改写即绕过多应用校验）。
+/// </para>
+/// <para>
+/// 同时实现 <see cref="IAppKeyFallbackProvider"/>：两条通道共存时由基础层统一
+/// <see cref="IAppKeyAccessor"/>（AsyncLocal 优先 + 本提供者兜底）消费，避免两个模块争抢同一注册。
+/// </para>
 /// </remarks>
-internal sealed class WebSocketAppKeyAccessor : IAppKeyAccessor
+internal sealed class WebSocketAppKeyAccessor : IAppKeyAccessor, IAppKeyFallbackProvider
 {
     private readonly IOptionsMonitor<FeishuWebSocketOptions> _options;
 

@@ -442,8 +442,8 @@ public static class FeishuMultiAppExtensions
                 : (IFeishuAppContext)appManager.GetDefaultApp();
         });
 
-        // 注册启动时验证过的配置快照（供内部组件使用，如 HttpClient 注册）
-        services.AddSingleton(configs);
+        // 配置快照只经 IOptions<List<FeishuAppConfig>> 提供（下方 Configure/PostConfigure 链）。
+        // 不再把可变的 List 实例注册成服务：它绕过热更新、与 IOptions 形成第二个真相源。
 
         // 注册 IOptions/IOptionsMonitor 绑定链路：
         // - 当提供 IConfiguration 时，使用配置节绑定以支持热更新（IOptionsMonitor<List<FeishuAppConfig>>）

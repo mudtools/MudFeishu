@@ -78,7 +78,12 @@ public class FeishuAppManager : DefaultAppManager<IFeishuAppContext>, IFeishuApp
 
     // 宿主自实现的外部标识反查提供者（可选，经 DI 解析，未注册时为 null）。
     // 基类构造不注入该提供者，故在本类叠加：内置索引未命中后再委托本提供者，语义与基类一致（fail-closed）。
-    private readonly IAppLookupProvider? _externalLookupProvider;
+    // **惰性解析**：在构造函数体内解析会让「提供者自身依赖 IFeishuAppManager」的宿主形成递归构造
+    // （DI 的循环检测覆盖不到工厂/构造体内的嵌套解析，表现为栈溢出而非可读异常）。
+    private readonly Lazy<IAppLookupProvider?> _externalLookupProvider;
+
+    /// <summary>宿主外部标识反查提供者（首次使用时解析，避免构造期反向依赖）。</summary>
+    private IAppLookupProvider? ExternalLookupProvider => _externalLookupProvider.Value;
 
     /// <summary>初始化飞书应用管理器，并预注册全部应用的懒加载上下文。</summary>
     /// <param name="serviceProvider">服务提供者。</param>
@@ -95,7 +100,9 @@ public class FeishuAppManager : DefaultAppManager<IFeishuAppContext>, IFeishuApp
         // 从根 SP 获取 IServiceScopeFactory，用于按需创建作用域解析 Scoped 依赖。
         _scopeFactory = serviceProvider.GetService<IServiceScopeFactory>();
         // 可选：宿主注册的外部标识反查提供者（未注册时仅内置索引参与反查）。
-        _externalLookupProvider = serviceProvider.GetService<IAppLookupProvider>();
+        // 惰性持有：提供者可能依赖本实例（如注入 IFeishuAppManager），构造期解析会递归构造。
+        _externalLookupProvider = new Lazy<IAppLookupProvider?>(
+            () => serviceProvider.GetService<IAppLookupProvider>());
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _configs = (configs as IList<FeishuAppConfig> ?? configs.ToList()).ToArray();
 
@@ -1055,8 +1062,8 @@ public class FeishuAppManager : DefaultAppManager<IFeishuAppContext>, IFeishuApp
             return true;
 
         // ② 宿主自实现提供者兜底（fail-closed + 必须命中已注册应用）。
-        if (_externalLookupProvider is null
-            || !_externalLookupProvider.TryResolveAppKey(externalIds, out var externalResolved)
+        if (ExternalLookupProvider is null
+            || !ExternalLookupProvider.TryResolveAppKey(externalIds, out var externalResolved)
             || string.IsNullOrEmpty(externalResolved)
             || !HasApp(externalResolved!))
         {
@@ -1088,7 +1095,7 @@ public class FeishuAppManager : DefaultAppManager<IFeishuAppContext>, IFeishuApp
         if (externalIds is null || externalIds.Count == 0)
             return Array.Empty<string>();
 
-        if (_externalLookupProvider is IMultiAppLookupProvider multiProvider)
+        if (ExternalLookupProvider is IMultiAppLookupProvider multiProvider)
         {
             var results = new List<string>();
             var seen = new HashSet<string>(StringComparer.Ordinal);

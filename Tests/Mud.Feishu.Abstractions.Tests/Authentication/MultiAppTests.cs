@@ -122,7 +122,7 @@ public class MultiAppTests
         // Act
         services.AddFeishuApp(configs);
         using var provider = services.BuildServiceProvider();
-        var resolvedConfigs = provider.GetRequiredService<List<FeishuAppConfig>>();
+        var resolvedConfigs = provider.GetRequiredService<IOptions<List<FeishuAppConfig>>>().Value;
 
         // Assert: AddFeishuApp 内部的 ValidateAndSetDefaultApp 应将 IsDefault 设为 true
         Assert.True(resolvedConfigs[0].IsDefault);

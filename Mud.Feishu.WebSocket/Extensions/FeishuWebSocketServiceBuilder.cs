@@ -372,7 +372,11 @@ public class FeishuWebSocketServiceBuilder
         var handlerTypes = _handlerTypes.ToArray();
         var handlerInstances = _handlerInstances.ToArray();
 
-        _services.AddSingleton<IFeishuEventHandlerFactory>(serviceProvider =>
+        // 先以具体类型注册（供本模块连接装配精确解析），接口注册转发到同一实例：
+        // 否则 IFeishuEventHandlerFactory 的最终归属由「谁最后注册」决定——Webhook 模块注册的是
+        // Scoped 的 DefaultFeishuEventHandlerFactory，两个模块共存时 WebSocket 侧可能拿到它，
+        // 事件类型不在其处理器表里 → 静默丢事件。
+        _services.AddSingleton(serviceProvider =>
         {
             var logger = serviceProvider.GetRequiredService<ILogger<ScopedFeishuEventHandlerFactory>>();
             var scopeFactory = serviceProvider.GetRequiredService<IServiceScopeFactory>();
@@ -383,6 +387,8 @@ public class FeishuWebSocketServiceBuilder
             return new ScopedFeishuEventHandlerFactory(
                 logger, scopeFactory, handlerTypes, defaultHandlerType, handlerInstances, ignoreUnknown, optionsMonitor);
         });
+        _services.AddSingleton<IFeishuEventHandlerFactory>(serviceProvider =>
+            serviceProvider.GetRequiredService<ScopedFeishuEventHandlerFactory>());
 
         // 注册事件拦截器集合（单例，按建造者登记顺序排序）
         // 说明：拦截器是横切关注点组件（日志、指标、审计），按约定无请求级状态，
@@ -396,9 +402,18 @@ public class FeishuWebSocketServiceBuilder
         //
         // 未登记的类型排在已登记类型之后（保持已登记类型的相对顺序稳定），
         // 所有容器内可见的 IFeishuEventInterceptor 都会被装配。
+        //
+        // ⚠️ 只枚举**非 Scoped** 描述符：本集合是 Singleton，从根容器解析 Scoped 拦截器
+        // （Webhook 模块的 AddInterceptor 注册为 Scoped）会在 ValidateScopes 下启动即抛异常，
+        // 非校验模式下则形成 captive dependency。Scoped 拦截器归其所属通道的作用域集合消费。
         _services.AddSingleton<IFeishuEventInterceptor[]>(serviceProvider =>
         {
-            return serviceProvider.GetRequiredService<IEnumerable<IFeishuEventInterceptor>>()
+            return _services
+                .Where(static d => d.ServiceType == typeof(IFeishuEventInterceptor)
+                    && d.Lifetime != ServiceLifetime.Scoped)
+                .Select(d => ResolveInterceptor(serviceProvider, d))
+                .Where(static i => i is not null)
+                .Cast<IFeishuEventInterceptor>()
                 .OrderBy(i =>
                 {
                     var index = _interceptorTypes.IndexOf(i.GetType());
@@ -406,6 +421,25 @@ public class FeishuWebSocketServiceBuilder
                 })
                 .ToArray();
         });
+    }
+
+    /// <summary>
+    /// 按描述符解析拦截器实例（不经「服务类型二次查找」——那会命中其它模块注册的同类型描述符）。
+    /// </summary>
+    /// <param name="serviceProvider">根服务提供者。</param>
+    /// <param name="descriptor">非 Scoped 的拦截器描述符。</param>
+    /// <returns>拦截器实例；描述符形态不含实现类型时返回 <see langword="null"/>。</returns>
+    private static IFeishuEventInterceptor? ResolveInterceptor(IServiceProvider serviceProvider, ServiceDescriptor descriptor)
+    {
+        if (descriptor.ImplementationInstance is IFeishuEventInterceptor instance)
+            return instance;
+
+        if (descriptor.ImplementationFactory is not null)
+            return descriptor.ImplementationFactory(serviceProvider) as IFeishuEventInterceptor;
+
+        return descriptor.ImplementationType is null
+            ? null
+            : ActivatorUtilities.GetServiceOrCreateInstance(serviceProvider, descriptor.ImplementationType) as IFeishuEventInterceptor;
     }
 
     /// <summary>
@@ -527,11 +561,16 @@ public class FeishuWebSocketServiceBuilder
             _services.AddSingleton<IFeishuSeqIDDeduplicator, FeishuSeqIDDeduplicator>();
         }
 
-        // E（2026-10-28）：WebSocket 侧补齐 IAppKeyAccessor（连接级常量语义）——
+        // E（2026-10-28）：WebSocket 侧补齐应用键来源（连接级常量语义）——
         // 此前仅 Webhook 通道注册，会话式事件处理器在 WS 宿主拿不到 CurrentAppKey，
-        // 多应用装配下会话请求全部落入 fail-fast。TryAdd 与 Webhook 共存（先注册者胜）。
-        _services.TryAddSingleton<WebSocketAppKeyAccessor>();
-        _services.TryAddSingleton<IAppKeyAccessor>(static sp => sp.GetRequiredService<WebSocketAppKeyAccessor>());
+        // 多应用装配下会话请求全部落入 fail-fast。
+        // 现在以 IAppKeyFallbackProvider 形式接入基础层的统一 IAppKeyAccessor（AsyncLocal 优先），
+        // 不再与 Webhook 争抢 IAppKeyAccessor 的注册（TryAdd 下先注册者胜出会让另一通道恒空）。
+        // 未接 AddFeishuApp（无统一访问器）时回退为本类直连 IAppKeyAccessor。
+        _services.TryAddSingleton<WebSocketAppKeyAccessor>(sp =>
+            new WebSocketAppKeyAccessor(sp.GetRequiredService<IOptionsMonitor<FeishuWebSocketOptions>>()));
+        _services.TryAddSingleton<IAppKeyFallbackProvider>(sp => sp.GetRequiredService<WebSocketAppKeyAccessor>());
+        _services.TryAddSingleton<IAppKeyAccessor>(sp => sp.GetRequiredService<WebSocketAppKeyAccessor>());
 
         // 注册重连策略（单例，如果未手动注册则使用指数退避策略）
         if (!_services.Any(s => s.ServiceType == typeof(IReconnectStrategy)))
@@ -591,7 +630,9 @@ public class FeishuWebSocketServiceBuilder
         {
             var logger = serviceProvider.GetRequiredService<ILogger<FeishuWebSocketClient>>();
             var loggerFactory = serviceProvider.GetRequiredService<ILoggerFactory>();
-            var eventHandlerFactory = serviceProvider.GetRequiredService<IFeishuEventHandlerFactory>();
+            // 解析本模块自己的工厂（具体类型），不取共享接口——Webhook 模块也会注册该接口，
+            // 最终归属随注册顺序漂移，取到 Webhook 的处理器表会静默丢事件。
+            var eventHandlerFactory = serviceProvider.GetRequiredService<ScopedFeishuEventHandlerFactory>();
             var interceptors = serviceProvider.GetRequiredService<IFeishuEventInterceptor[]>();
             // 传入 IOptionsMonitor 而非 CurrentValue 快照
             var optionsMonitor = serviceProvider.GetRequiredService<IOptionsMonitor<FeishuWebSocketOptions>>();

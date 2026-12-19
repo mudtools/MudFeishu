@@ -298,6 +298,14 @@ public static class FeishuServiceCollectionExtensions
         // ② 自定义持有器必须为单例，且须在首次访问应用上下文之前完成注册（晚于首次访问则适配器已固化默认实例）。
         services.TryAddSingleton<IAppContextHolder, AsyncLocalAppContextSwitcher>();
 
+        // 应用键上下文访问器默认实现：AsyncLocal（Webhook 请求级）优先 + 连接级提供者兜底（WebSocket）。
+        // 由基础层统一注册，使两个通道模块不必再用 TryAdd 争抢同一接口（先注册者胜出会让另一通道
+        // 的 CurrentAppKey 恒空）；通道侧只注册自己的写入方 / IAppKeyFallbackProvider。
+        // 宿主自定义 IAppKeyAccessor 时 TryAdd 语义保证其优先。
+        services.TryAddSingleton<Mud.Feishu.Abstractions.Services.IAppKeyAccessor>(sp =>
+            new Mud.Feishu.Abstractions.Services.AppKeyAccessor(
+                sp.GetService<Mud.Feishu.Abstractions.Services.IAppKeyFallbackProvider>()));
+
         // ITokenStore 注册检测。
         // 此处使用 Any 检测而非 TryAdd 是为了支持 Redis 预注册场景：
         // 用户通过 AddRedisTokenStore() 在 AddFeishuApp 之前注册自定义 ITokenStore，
@@ -419,19 +427,23 @@ public static class FeishuServiceCollectionExtensions
     /// </remarks>
     private static void DecorateTokenStoreFactoryForEncryption(IServiceCollection services)
     {
+        // 幂等守卫：本方法可能被多次装配路径触发（重复 AddFeishuApp / 与 Redis 扩展组合）。
+        // 不幂等会叠两层装饰器 —— 写路径双重加密、读路径单次解密，令牌整体不可用。
+        // 判据不能用「最后描述符的 ImplementationType == EncryptedFeishuTokenStoreFactory」：
+        // 装饰后的注册是**工厂形式**，ImplementationType 恒为 null，该判据永远为假。
+        // 故按集合登记私有标记（标记随 IServiceCollection 走，不跨容器共享）。
+        if (services.Any(d => d.ServiceType == typeof(TokenStoreFactoryEncryptionMarker)))
+        {
+            return;
+        }
+
         var descriptor = services.LastOrDefault(d => d.ServiceType == typeof(IFeishuTokenStoreFactory));
         if (descriptor == null)
         {
             return;
         }
 
-        // 加密装饰器幂等守卫。
-        // 检测是否已装饰：若实现工厂返回的是 EncryptedFeishuTokenStoreFactory 则跳过。
-        // 通过检查 ImplementationFactory 的目标类型（若为已装饰的工厂类型则跳过）。
-        if (descriptor.ImplementationType == typeof(EncryptedFeishuTokenStoreFactory))
-        {
-            return;
-        }
+        services.AddSingleton<TokenStoreFactoryEncryptionMarker>();
 
         services.Remove(descriptor);
         services.AddSingleton<IFeishuTokenStoreFactory>(sp =>
@@ -495,6 +507,16 @@ public static class FeishuServiceCollectionExtensions
 
         throw new InvalidOperationException(
             $"无法从 IFeishuTokenStoreFactory 的注册描述符（{descriptor.Lifetime}）构建实例。");
+    }
+
+    /// <summary>
+    /// 加密装饰器已安装的集合级标记（<see cref="DecorateTokenStoreFactoryForEncryption"/> 的幂等判据）。
+    /// </summary>
+    /// <remarks>
+    /// 私有嵌套类型：仅存在于 <see cref="IServiceCollection"/> 中充当一次性标记，永不参与解析。
+    /// </remarks>
+    private sealed class TokenStoreFactoryEncryptionMarker
+    {
     }
 
     /// <summary>

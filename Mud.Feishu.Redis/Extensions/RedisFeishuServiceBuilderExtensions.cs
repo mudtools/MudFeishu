@@ -420,7 +420,7 @@ public static class RedisFeishuServiceBuilderExtensions
         // 注意：**不得**经 IFeishuTokenStoreFactory 解析——AddFeishuAppBaseServices 末尾会对工厂叠加
         // EncryptedFeishuTokenStoreFactory 装饰器，工厂返回的可能是 EncryptedTokenStore，
         // 强制转换回 RedisTokenStore 会抛 InvalidCastException。
-        services.AddSingleton<RedisTokenStore>(sp =>
+        services.TryAddSingleton<RedisTokenStore>(sp =>
         {
             var redis = sp.GetRequiredService<IConnectionMultiplexer>();
             var options = sp.GetRequiredService<RedisOptions>();
@@ -432,7 +432,7 @@ public static class RedisFeishuServiceBuilderExtensions
             return new RedisTokenStore(redis, logger, keyPrefix);
         });
 
-        services.AddSingleton<RedisUserTokenStore>(sp =>
+        services.TryAddSingleton<RedisUserTokenStore>(sp =>
         {
             var innerStore = sp.GetRequiredService<RedisTokenStore>();
             var redis = sp.GetRequiredService<IConnectionMultiplexer>();

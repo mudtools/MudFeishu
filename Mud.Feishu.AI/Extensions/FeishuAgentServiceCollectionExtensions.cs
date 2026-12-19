@@ -364,12 +364,9 @@ public static class FeishuAgentServiceCollectionExtensions
             builder.Configure(configure);
         }
 
-        services.TryAddSingleton(static sp =>
-        {
-            var options = sp.GetRequiredService<IOptions<ImConversationOptions>>().Value;
-            options.Validate();
-            return Options.Create(options);
-        });
+        // 不得再注册 IOptions<ImConversationOptions>：消费方（ImMessageConversationalEventHandler）
+        // 注入的正是该类型，用工厂再注册同一服务类型会在工厂内解析自身 —— 解析线程永久阻塞
+        // （非循环依赖异常）。校验由 IOptions 管线的 ValidateOnStart 承担。
 
         // 内置装配器集：默认只启用 SenderInfo（零外部调用）；其余宿主显式装配。
         if (assemblers.HasFlag(ImConversationAssemblers.SenderInfo))

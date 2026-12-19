@@ -763,9 +763,11 @@ public class FeishuWebhookServiceBuilder
         _services.TryAddSingleton<FeishuWebhookInterceptorRegistry>();
 
         // 注册 AppKey 上下文访问器（单例，基于 AsyncLocal 的线程安全实现）
-        // 同时注册 IAppKeyAccessor 和 IWebhookAppKeyAccessor，指向同一个实例
-        _services.TryAddSingleton<WebhookAppKeyAccessor>();
-        _services.TryAddSingleton<IAppKeyAccessor>(sp => sp.GetRequiredService<WebhookAppKeyAccessor>());
+        // 统一委托容器里的 IAppKeyAccessor（基础层默认 = AsyncLocal + 连接级兜底），
+        // 不再自行注册 IAppKeyAccessor：WebSocket 与 Webhook 共享同一注册时，两个 TryAdd
+        // 只能存活一个，另一通道的 CurrentAppKey 会恒为空。
+        _services.TryAddSingleton<WebhookAppKeyAccessor>(sp =>
+            new WebhookAppKeyAccessor(sp.GetService<IAppKeyAccessor>()));
         _services.TryAddSingleton<IWebhookAppKeyAccessor>(sp => sp.GetRequiredService<WebhookAppKeyAccessor>());
 
         // 注册工具服务（单例）
@@ -785,7 +787,28 @@ public class FeishuWebhookServiceBuilder
 
         // 其他作用域服务
         _services.TryAddScoped<IFeishuEventDecryptor, FeishuEventDecryptor>();
-        _services.TryAddScoped<IFeishuWebhookService, FeishuWebhookService>();
+        // 显式工厂：处理器工厂与拦截器集合都取**本模块**的那一份（具体类型 / 本模块登记表过滤）。
+        // 直接以类型注册会让 FeishuWebhookService 注入共享接口 IFeishuEventHandlerFactory 与
+        // IFeishuEventInterceptor[]（WebSocket 模块也注册这两个服务），最终取到谁取决于注册顺序——
+        // 取到 WebSocket 的处理器表会让 Webhook 事件静默不落处理器。
+        _services.TryAddScoped<IFeishuWebhookService>(serviceProvider => new FeishuWebhookService(
+            serviceProvider.GetRequiredService<IOptionsMonitor<FeishuWebhookOptions>>(),
+            serviceProvider.GetRequiredService<IFeishuEventValidator>(),
+            serviceProvider.GetRequiredService<IFeishuEventDecryptor>(),
+            serviceProvider.GetRequiredService<DefaultFeishuEventHandlerFactory>(),
+            serviceProvider.GetRequiredService<ILogger<FeishuWebhookService>>(),
+            serviceProvider.GetServices<IFeishuEventInterceptor>()
+                .Where(i => _interceptorTypes.Contains(i.GetType()))
+                .OrderBy(i => _interceptorTypes.IndexOf(i.GetType()))
+                .ToArray(),
+            serviceProvider.GetRequiredService<FeishuWebhookConcurrencyService>(),
+            serviceProvider.GetRequiredService<IFeishuEventDeduplicator>(),
+            serviceProvider.GetRequiredService<IEncryptKeyProvider>(),
+            serviceProvider.GetRequiredService<FeishuWebhookHandlerRegistry>(),
+            serviceProvider.GetRequiredService<FeishuWebhookInterceptorRegistry>(),
+            serviceProvider,
+            serviceProvider.GetRequiredService<IWebhookAppKeyAccessor>(),
+            serviceProvider.GetService<IFailedEventStore>()));
         _services.TryAddScoped<ISecurityAuditService, SecurityAuditService>();
 
         // W-09：此处**不得**注册中间件（历史遗留的两处 TryAddSingleton 已删除）。
@@ -916,7 +939,11 @@ public class FeishuWebhookServiceBuilder
                 "至少需要一个全局注册的事件处理器（AddHandler<T>()）作为默认处理器。" +
                 "应用专属处理器（AddHandler<T>(appKey)）不得充当全局默认处理器——否则会产生跨应用事件串扰。");
 
-        _services.TryAddScoped<IFeishuEventHandlerFactory>(serviceProvider =>
+        // 以具体类型注册本模块的工厂，再让共享接口转发到它：
+        // WebSocket 模块也会注册 IFeishuEventHandlerFactory（单例的 ScopedFeishuEventHandlerFactory），
+        // 共享接口最终归属随注册顺序漂移；具体类型注册保证本模块内部（FeishuWebhookService）
+        // 始终拿到自己的处理器表。
+        _services.TryAddScoped<DefaultFeishuEventHandlerFactory>(serviceProvider =>
         {
             var logger = serviceProvider.GetRequiredService<ILogger<DefaultFeishuEventHandlerFactory>>();
             var handlers = serviceProvider.GetRequiredService<IEnumerable<IFeishuEventHandler>>()
@@ -926,6 +953,8 @@ public class FeishuWebhookServiceBuilder
                 ?? throw new InvalidOperationException($"无法获取默认处理器: {defaultHandlerType.Name}");
             return new DefaultFeishuEventHandlerFactory(logger, handlers, defaultHandler);
         });
+        _services.TryAddScoped<IFeishuEventHandlerFactory>(serviceProvider =>
+            serviceProvider.GetRequiredService<DefaultFeishuEventHandlerFactory>());
 
         // 注册事件拦截器集合（作用域，按注册顺序排序）
         _services.TryAddScoped<IFeishuEventInterceptor[]>(serviceProvider =>

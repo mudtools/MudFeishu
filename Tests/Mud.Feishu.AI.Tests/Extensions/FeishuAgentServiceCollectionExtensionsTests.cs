@@ -121,6 +121,24 @@ public class FeishuAgentServiceCollectionExtensionsTests
                 "FeishuConversation 节是 Memory/Redis 双后端的单一 TTL 阈值源");
     }
 
+    /// <summary>
+    /// 回归锚（DI 注册链路审查）：<c>AddFeishuImConversationHandler</c> 曾以工厂注册
+    /// <c>IOptions&lt;ImConversationOptions&gt;</c>，而工厂体内又解析同一服务类型——
+    /// MS DI 的工厂注册不参与循环依赖检测，首次解析会永久阻塞线程（不是抛异常）。
+    /// 结构断言：该类型只能由选项管线提供，不得出现自定义描述符。
+    /// </summary>
+    [Fact]
+    public void AddFeishuImConversationHandler_ShouldNotRegisterOptionsTypeItself()
+    {
+        var services = new ServiceCollection();
+
+        services.AddFeishuImConversationHandler();
+
+        services.Where(d => d.ServiceType == typeof(IOptions<Mud.Feishu.AI.Events.ImConversationOptions>))
+            .Should().BeEmpty(
+                "IOptions<T> 由 AddOptions<T> 管线提供；自定义工厂在工厂内解析自身会让首次解析永久阻塞");
+    }
+
     /// <summary>探针工具源：记录收到的 <see cref="IServiceProvider"/> 以断言「根作用域」契约。</summary>
     private sealed class ProbeToolSource : FeishuAgentToolSource
     {

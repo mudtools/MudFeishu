@@ -721,9 +721,6 @@ public static class FeishuToolsServiceCollectionExtensions
         // 「用量归因」属于运维基线能力，而聚合本身无 IO、无外部依赖（关掉它没有收益）。
         services.TryAddSingleton<IFeishuUsageMeter, InMemoryFeishuUsageMeter>();
 
-        // E-2 自检面：诊断 API 依赖注册表 + 配置，故与工具面基础设施同装配（Demo --doctor 的消费点）。
-        services.TryAddSingleton<IFeishuDiagnosticsProbe>(static sp => new FeishuDiagnosticsProbe(sp));
-
         return services;
     }
 

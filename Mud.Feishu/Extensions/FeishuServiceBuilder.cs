@@ -340,7 +340,7 @@ public class FeishuServiceBuilder
     {
         if (_registrars.TryGetValue(module, out var registrar))
         {
-            if (_configuration.TryAdd(module))
+            if (_configuration.TryAdd(module) && TryMarkModuleRegistered(module))
             {
                 registrar.Register(_services);
             }
@@ -348,6 +348,33 @@ public class FeishuServiceBuilder
         // 自定义模块（不在 _registrars 中）不在此处标记 added，
         // 由 RegisterModule 显式注册时标记，避免静默跳过。
         return this;
+    }
+
+    /// <summary>
+    /// 跨 builder 的模块级幂等标记（同一 <see cref="IServiceCollection"/> 上多次调用
+    /// <c>AddFeishuServices</c> 时阻止同一模块重复注册）。
+    /// </summary>
+    /// <param name="module">模块。</param>
+    /// <returns>首次登记返回 <see langword="true"/>；该集合已登记过此模块返回 <see langword="false"/>。</returns>
+    /// <remarks>
+    /// <see cref="FeishuServiceConfiguration"/> 只在**单个** builder 实例内去重，而每次
+    /// <c>AddFeishuServices</c>/<c>AddFeishu</c> 都新建 builder。模块 registrar 会向 HttpClient
+    /// 管道追加 handler 与命名客户端配置委托，重复注册会在解析时叠加 handler（同一
+    /// <c>DelegatingHandler</c> 被复用即抛 "The 'InnerHandler' property must be null"）。
+    /// 标记以私有嵌套类型的实例描述符形式落在集合里，不参与解析。
+    /// </remarks>
+    private bool TryMarkModuleRegistered(FeishuModule module)
+    {
+        if (_services.Any(d =>
+            d.ServiceType == typeof(FeishuModuleRegistrationMarker)
+            && d.ImplementationInstance is FeishuModuleRegistrationMarker marker
+            && marker.Module == module))
+        {
+            return false;
+        }
+
+        _services.AddSingleton(new FeishuModuleRegistrationMarker(module));
+        return true;
     }
 
     /// <summary>
@@ -360,12 +387,22 @@ public class FeishuServiceBuilder
         if (registrar == null)
             throw new ArgumentNullException(nameof(registrar));
 
-        if (_configuration.TryAdd(registrar.Module))
+        if (_configuration.TryAdd(registrar.Module) && TryMarkModuleRegistered(registrar.Module))
         {
             registrar.Register(_services);
             _registrars[registrar.Module] = registrar;
         }
         return this;
+    }
+
+    /// <summary>
+    /// 模块已在集合上登记的标记（私有嵌套类型，仅作集合级幂等判据，不参与解析）。
+    /// </summary>
+    private sealed class FeishuModuleRegistrationMarker
+    {
+        public FeishuModuleRegistrationMarker(FeishuModule module) => Module = module;
+
+        public FeishuModule Module { get; }
     }
 
     /// <summary>
